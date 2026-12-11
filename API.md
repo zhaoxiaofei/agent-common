@@ -211,3 +211,26 @@ Counterexample: do not treat a `recovered` outcome as proof that every check
 ran; skipped checks are recorded as `CHECKS_SKIPPED` with their own omissions.
 Do not catch `ThresholdExceeded` and continue — it is the operator-selected
 stop, and only cleanup belongs in its handler.
+
+## `pausetime` — pause-aware command timeouts
+
+Use this module wherever a `--timeout`/`--timeout-seconds` budget waits on a
+child process.  It mirrors the stdlib signatures, so a call site changes only
+its wait expression:
+
+```python
+from agent_common import pausetime
+
+rc = pausetime.wait(proc, timeout=600)
+out, err = pausetime.communicate(proc, input=prompt, timeout=300)
+```
+
+Both raise `subprocess.TimeoutExpired` on expiry (never kill the process).  A
+deliberate `kill -STOP`/`kill -CONT` of the agent or of the orchestrator is not
+charged to the budget; the caller keeps its existing process-group cleanup.
+`ActiveClock` exposes the same active-time accounting to a caller-owned loop
+such as GDP's heartbeat loop.
+
+Counterexample: do not compare `time.monotonic()` against a budget after
+`SIGSTOP`; the wall clock advances while the process is stopped.  Also pass
+`timeout=0`/`None` for "disabled", as the pipeline CLIs document.

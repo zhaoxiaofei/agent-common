@@ -18,6 +18,7 @@ agent_common/                 the import package (underscores)
                               (paper-refine + paper-refine-eval)
   agent_cli.py                dsh argv construction (GDP + paper-refine)
   recovery.py                 severity tiers, recovery records/journal and fail-tier policy
+  pausetime.py                pause-aware command waits (SIGSTOP/SIGCONT excluded)
 check_*.py                    cross-repo consistency checks
 test_llm_retry.py             retry-policy tests
 ```
@@ -167,6 +168,9 @@ policy — was modified locally.
   paper-refine-eval's `pr_eval.llm` both use it.
 * `agent_cli.py` — `build_dsh_argv` for a one-shot headless run.  GDP's runner
   and the paper-refine adapters both use it.
+* `pausetime.py` — pause-aware `wait`/`communicate` replacements and the
+  `ActiveClock` used by the consumer timeout loops; a stopped agent or
+  orchestrator does not consume a `--timeout` budget.
 * `recovery.py` — the shared severity taxonomy, `Diagnostic`/`RecoveryRecord`
   shape, the incremental JSONL journal with its documented fallback, the
   `MarkdownReport` commit/run renderer, and the strict `--fail-tier` policy.

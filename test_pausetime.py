@@ -1,0 +1,216 @@
+"""Pause-aware timeout tests: stopped agents must not consume the budget."""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from agent_common import pausetime
+
+HERE = Path(__file__).resolve().parent
+PYTHON = sys.executable
+
+
+def _spawn(code: str) -> subprocess.Popen:
+    return subprocess.Popen(
+        [PYTHON, "-c", textwrap.dedent(code)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _reap(proc: subprocess.Popen) -> None:
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+@unittest.skipUnless(
+    os.name == "posix" and os.path.isdir("/proc") and hasattr(signal, "SIGSTOP"),
+    "pause-aware child detection needs Linux /proc and POSIX signals",
+)
+class PauseAwareTimeoutTests(unittest.TestCase):
+    def test_a_running_child_still_times_out(self):
+        proc = _spawn("import time; time.sleep(5)")
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                pausetime.wait(proc, 0.3)
+        finally:
+            _reap(proc)
+
+    def test_a_fast_child_returns_its_exit_code(self):
+        proc = _spawn("raise SystemExit(3)")
+        try:
+            self.assertEqual(pausetime.wait(proc, 5), 3)
+        finally:
+            _reap(proc)
+
+    def test_a_stopped_child_does_not_consume_the_wait_budget(self):
+        proc = _spawn(
+            """
+            import os, signal, time
+            os.kill(os.getpid(), signal.SIGSTOP)
+            time.sleep(0.2)
+            """
+        )
+        timer = threading.Timer(0.4, os.kill, args=(proc.pid, signal.SIGCONT))
+        timer.start()
+        try:
+            # Wall time is about 0.6 s; active time is about 0.2 s.  A plain
+            # wait(timeout=0.35) would report a timeout during the pause.
+            start = time.monotonic()
+            self.assertEqual(pausetime.wait(proc, 0.35), 0)
+            self.assertGreaterEqual(time.monotonic() - start, 0.45)
+        finally:
+            timer.cancel()
+            _reap(proc)
+
+    def test_a_stopped_child_does_not_consume_the_communicate_budget(self):
+        proc = _spawn(
+            """
+            import os, signal, time
+            os.kill(os.getpid(), signal.SIGSTOP)
+            time.sleep(0.2)
+            print("finished")
+            """
+        )
+        timer = threading.Timer(0.4, os.kill, args=(proc.pid, signal.SIGCONT))
+        timer.start()
+        try:
+            out, err = pausetime.communicate(proc, timeout=0.35)
+            self.assertIn("finished", out)
+            self.assertEqual(err, "")
+        finally:
+            timer.cancel()
+            _reap(proc)
+
+    def test_a_stopped_orchestrator_does_not_consume_the_budget(self):
+        script = textwrap.dedent(
+            """
+            import subprocess, sys
+            sys.path.insert(0, %r)
+            from agent_common import pausetime
+
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.5)"])
+            sys.exit(pausetime.wait(child, 0.4))
+            """
+            % str(HERE)
+        )
+        proc = subprocess.Popen([PYTHON, "-c", script])
+        try:
+            time.sleep(0.15)
+            os.kill(proc.pid, signal.SIGSTOP)
+            time.sleep(0.6)
+            os.kill(proc.pid, signal.SIGCONT)
+            self.assertEqual(proc.wait(timeout=5), 0)
+        finally:
+            _reap(proc)
+
+    def test_a_stopped_orchestrator_does_not_consume_the_communicate_budget(self):
+        script = textwrap.dedent(
+            """
+            import subprocess, sys
+            sys.path.insert(0, %r)
+            from agent_common import pausetime
+
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            pausetime.communicate(child, timeout=0.4)
+            sys.exit(0)
+            """
+            % str(HERE)
+        )
+        proc = subprocess.Popen([PYTHON, "-c", script])
+        try:
+            time.sleep(0.15)
+            os.kill(proc.pid, signal.SIGSTOP)
+            time.sleep(0.6)
+            os.kill(proc.pid, signal.SIGCONT)
+            self.assertEqual(proc.wait(timeout=5), 0)
+        finally:
+            _reap(proc)
+
+    def test_communicate_returns_output(self):
+        proc = _spawn("import sys; print('hello'); print('world')")
+        try:
+            out, err = pausetime.communicate(proc, timeout=5)
+            self.assertEqual(out, "hello\nworld\n")
+            self.assertEqual(err, "")
+        finally:
+            _reap(proc)
+
+    def test_communicate_delivers_input_larger_than_a_poll_slice(self):
+        proc = subprocess.Popen(
+            [
+                PYTHON,
+                "-c",
+                "import sys, time; time.sleep(0.3); print(len(sys.stdin.read()))",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            out, err = pausetime.communicate(proc, input="x" * 100000, timeout=5)
+            self.assertEqual(out.strip(), "100000")
+            self.assertEqual(err, "")
+        finally:
+            _reap(proc)
+
+    def test_communicate_times_out_on_a_running_child(self):
+        proc = _spawn("import time; time.sleep(5)")
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                pausetime.communicate(proc, timeout=0.3)
+        finally:
+            _reap(proc)
+
+    def test_a_non_numeric_pid_still_builds_a_clock(self):
+        # A Mock/fake Popen in a consumer test has no numeric pid; the sampler
+        # must still work and the class must not raise.
+        clock = pausetime.ActiveClock(object())
+        try:
+            self.assertGreaterEqual(clock.elapsed(), 0.0)
+        finally:
+            clock.close()
+
+    def test_wait_accepts_a_fake_process_without_poll(self):
+        class FakeProc:
+            pid = None
+            args = None
+
+            def wait(self, timeout=None):
+                return 0
+
+        self.assertEqual(pausetime.wait(FakeProc(), 0.1), 0)
+
+    def test_a_zero_timeout_means_no_deadline(self):
+        proc = _spawn("import time; time.sleep(0.3); raise SystemExit(4)")
+        try:
+            self.assertEqual(pausetime.wait(proc, 0), 4)
+        finally:
+            _reap(proc)
+
+
+if __name__ == "__main__":
+    unittest.main()
