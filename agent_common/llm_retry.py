@@ -52,6 +52,13 @@ HOP_BY_HOP_HEADERS = frozenset(
 #: upstream's value as well is what produced duplicate Server/Date values.
 PROXY_RESPONSE_HEADERS = frozenset({"server", "date", "content-length"})
 
+#: A request body larger than this is rejected before it is buffered.  Both
+#: loopback proxies run on the local machine, but the client-declared
+#: Content-Length is untrusted; without a bound a local client can make the
+#: orchestrator allocate until it is killed.  32 MiB leaves room for a long
+#: chat-completions prompt while staying far below the machine's memory.
+MAX_REQUEST_BODY_BYTES = 32 << 20
+
 
 def _connection_tokens(values: Iterable[Any]) -> set:
     """Header names the Connection header declares hop-by-hop (RFC 7230 6.1)."""
@@ -101,6 +108,12 @@ def _read_request_body(
     length = _declared_content_length(headers)
     if not length:
         return None
+    if length > MAX_REQUEST_BODY_BYTES:
+        # Reject the declaration before reading a single body byte; both
+        # proxies already map ValueError to a clean client error.
+        raise ValueError(
+            "request body is larger than %d bytes" % MAX_REQUEST_BODY_BYTES
+        )
     chunks = []
     remaining = length
     while remaining:

@@ -22,6 +22,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as _dt
 import json
+import math
 import os
 import re
 import sys
@@ -242,7 +243,7 @@ def _looks_url_shaped(text: str) -> bool:
 def _redact_textual_userinfo(base: str) -> str:
     """Mask the userinfo of an authority ``urlsplit`` could not represent."""
     match = re.match(
-        r"^(?P<prefix>(?:[A-Za-z][A-Za-z0-9+.\-]*:)?/{0,2})(?P<rest>.*)$",
+        r"^(?P<prefix>(?:[A-Za-z][A-Za-z0-9+.\-]*:)?/*)(?P<rest>.*)$",
         base,
     )
     if match is None:
@@ -264,7 +265,9 @@ def _redact_url_textually(raw: str) -> str:
     """Scrub a URL ``urlsplit`` did not expose as scheme + authority.
 
     Covers scheme-relative (``//user:pw@host/v1``), one-slash
-    (``http:/user:pw@host/v1``) and bare-userinfo (``user:pw@host/v1``) forms.
+    (``http:/user:pw@host/v1``), triple-or-more-slash
+    (``http:///user:pw@host/v1``) and bare-userinfo (``user:pw@host/v1``)
+    forms.
     """
     head, fragment_separator, fragment = raw.partition("#")
     base, query_separator, query = head.partition("?")
@@ -561,7 +564,15 @@ def format_diagnostic(tier: Any, code: Any, message: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def redact_value(value: Any) -> Any:
+#: A diagnostic context deeper than this is a malformed/hostile value, not
+#: useful audit detail; keep the incident path bounded instead of recursing
+#: until Python raises RecursionError.
+_MAX_REDACT_DEPTH = 64
+
+
+def redact_value(
+    value: Any, _seen: Optional[set] = None, _depth: int = 0
+) -> Any:
     """Return a copy of ``value`` with credential-looking fields masked.
 
     Example: ``redact_value({"api_key": "sk-1"})`` returns
@@ -571,18 +582,40 @@ def redact_value(value: Any) -> Any:
     credential and stays readable; a credential-bearing URL under an ordinary
     key (``endpoint``) is still reduced to its credential-free shell.
     """
+    if _depth > _MAX_REDACT_DEPTH:
+        return "<truncated>"
     if isinstance(value, Mapping):
-        result = {}
-        for key, item in value.items():
-            if isinstance(key, str) and _credential_key(key):
-                result[key] = "<redacted>"
-            else:
-                result[key] = redact_value(item)
-        return result
+        seen = _seen if _seen is not None else set()
+        marker = id(value)
+        if marker in seen:
+            return "<cycle>"
+        seen.add(marker)
+        try:
+            result = {}
+            for key, item in value.items():
+                if isinstance(key, str) and _credential_key(key):
+                    result[key] = "<redacted>"
+                else:
+                    result[key] = redact_value(item, seen, _depth + 1)
+            return result
+        finally:
+            seen.discard(marker)
     if isinstance(value, (list, tuple)):
-        return [redact_value(item) for item in value]
+        seen = _seen if _seen is not None else set()
+        marker = id(value)
+        if marker in seen:
+            return "<cycle>"
+        seen.add(marker)
+        try:
+            return [redact_value(item, seen, _depth + 1) for item in value]
+        finally:
+            seen.discard(marker)
     if isinstance(value, str):
-        return _redact_url(value)
+        # A free-text credential assignment (``token=...``,
+        # ``Authorization: Bearer ...``) is exactly as sensitive as a
+        # credential-named mapping key, so the structured path runs the same
+        # scanner as the prose path.
+        return redact_text(_redact_url(value))
     return value
 
 
@@ -997,8 +1030,13 @@ def _json_safe(value: Any, _seen: Optional[set] = None) -> Any:
     ``json.dumps`` violated that promise; non-JSON values are converted instead
     of aborting the incident path.
     """
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if value is None or isinstance(value, (str, int, bool)):
         return value
+    if isinstance(value, float):
+        # The journal is JSONL; bare NaN/Infinity is not valid JSON even
+        # though Python's own loader accepts it.  Keep the value visible as
+        # text instead of silently writing an invalid line.
+        return value if math.isfinite(value) else str(value)
     seen = _seen if _seen is not None else set()
     if isinstance(value, Mapping):
         marker = id(value)
@@ -1099,14 +1137,20 @@ class RecoveryJournal:
             self.directory.mkdir(parents=True, exist_ok=True)
             _atomic_write_text(
                 self.run_path,
-                json.dumps(_json_safe(manifest), indent=2, sort_keys=True),
+                json.dumps(
+                    _json_safe(manifest), indent=2, sort_keys=True, allow_nan=False
+                ),
             )
             self.status = "in_progress"
             return True
         except (OSError, TypeError, ValueError) as exc:
             self._record_audit_error("JOURNAL_START_FAILED", exc)
+            # The in-progress manifest above is only the intended state; a
+            # failed start must not report a live run to a status reader,
+            # neither in memory nor in the fallback copy it writes below.
+            self.status = "start_failed"
+            manifest["status"] = self.status
             self._fallback_manifest(manifest)
-            self.status = "in_progress"
             return False
 
     def _seed_sequence(self) -> None:
@@ -1144,6 +1188,13 @@ class RecoveryJournal:
         self._event_ids = known
         self._sequence = max(self._sequence, highest)
 
+    def _allocate_event_id(self) -> Tuple[str, int]:
+        """Allocate an event id and its sequence under one lock."""
+        with self._lock:
+            self._seed_sequence()
+            self._sequence += 1
+            return "%s-%04d" % (self.run_id, self._sequence), self._sequence
+
     def next_event_id(self) -> str:
         """Allocate the next stable event identifier for this run.
 
@@ -1152,10 +1203,7 @@ class RecoveryJournal:
         Counterexample: deriving the identifier from a timestamp alone can
         collide when two threads record events in the same instant.
         """
-        with self._lock:
-            self._seed_sequence()
-            self._sequence += 1
-            return "%s-%04d" % (self.run_id, self._sequence)
+        return self._allocate_event_id()[0]
 
     def append(self, record: Mapping[str, Any]) -> bool:
         """Append one recovery record, falling back when the primary path fails.
@@ -1196,7 +1244,10 @@ class RecoveryJournal:
 
     def _append_line(self, path: Path, payload: Mapping[str, Any]) -> None:
         line = json.dumps(
-            _json_safe(dict(payload)), sort_keys=True, ensure_ascii=False
+            _json_safe(dict(payload)),
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
         )
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(line + "\n")
@@ -1222,7 +1273,10 @@ class RecoveryJournal:
             _atomic_write_text(
                 self.fallback_directory / ("%s-run.json" % self.run_id),
                 json.dumps(
-                    _json_safe(dict(manifest)), indent=2, sort_keys=True
+                    _json_safe(dict(manifest)),
+                    indent=2,
+                    sort_keys=True,
+                    allow_nan=False,
                 ),
             )
         except (OSError, TypeError, ValueError) as exc:
@@ -1277,7 +1331,7 @@ class RecoveryJournal:
                     self.directory.mkdir(parents=True, exist_ok=True)
                     self._append_line(self.events_path, payload)
                     written.append(payload)
-                except OSError as exc:
+                except Exception as exc:  # noqa: BLE001 - flush_audit never raises
                     self._record_audit_error("JOURNAL_FLUSH_FAILED", exc)
                     break
             self.pending = [item for item in self.pending if item not in written]
@@ -1330,7 +1384,10 @@ class RecoveryJournal:
                     continue
                 try:
                     existing = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
+                except (OSError, ValueError, RecursionError):
+                    # A deeply nested manifest is malformed input, not a reason
+                    # to abort finalize; the documented path recovers
+                    # started_at when possible and otherwise carries None.
                     continue
                 if isinstance(existing, Mapping):
                     manifest["started_at"] = existing.get("started_at")
@@ -1341,9 +1398,11 @@ class RecoveryJournal:
             self.directory.mkdir(parents=True, exist_ok=True)
             _atomic_write_text(
                 self.run_path,
-                json.dumps(_json_safe(manifest), indent=2, sort_keys=True),
+                json.dumps(
+                    _json_safe(manifest), indent=2, sort_keys=True, allow_nan=False
+                ),
             )
-        except (OSError, TypeError, ValueError) as exc:
+        except (OSError, TypeError, ValueError, RecursionError) as exc:
             self._record_audit_error("JOURNAL_FINALIZE_FAILED", exc)
             self._fallback_manifest(manifest)
         return manifest
@@ -1706,17 +1765,33 @@ class RecoveryController:
         the audit; only incidents and their recoveries belong here.
         """
         with self._lock:
-            self._sequence += 1
-            event_id = (
-                self.journal.next_event_id()
-                if self.journal is not None
-                else "%s-%04d" % (self.run_id, self._sequence)
-            )
+            if self.journal is not None:
+                # The journal seeds its counter from records an earlier
+                # process already wrote; the record's sequence must match the
+                # event id it was just given or records() reorders the audit.
+                allocator = getattr(self.journal, "_allocate_event_id", None)
+                if allocator is not None:
+                    event_id, sequence = allocator()
+                else:
+                    # A caller-supplied journal double may expose only the
+                    # documented next_event_id(); keep that shape working.
+                    event_id = self.journal.next_event_id()
+                    match = re.search(r"-(\d+)$", str(event_id))
+                    sequence = (
+                        int(match.group(1))
+                        if match is not None
+                        else self._sequence + 1
+                    )
+                self._sequence = max(self._sequence, sequence)
+            else:
+                self._sequence += 1
+                sequence = self._sequence
+                event_id = "%s-%04d" % (self.run_id, sequence)
             record = RecoveryRecord(
                 run_id=self.run_id,
                 event_id=event_id,
                 timestamp=_timestamp(self.clock),
-                sequence=self._sequence,
+                sequence=sequence,
                 code=diagnostic.code,
                 tier=diagnostic.tier,
                 operation=diagnostic.operation,

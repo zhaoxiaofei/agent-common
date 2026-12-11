@@ -131,6 +131,9 @@ class ActiveClock:
         # (GDP starts a session before it enters the wait loop).
         self._last_tick = min(float(started), now) if started is not None else now
         self._last_heartbeat = now
+        # Process CPU time is independent evidence that the interpreter kept
+        # executing while the sampler thread was starved of the GIL.
+        self._last_cpu = time.process_time()
         self._active = 0.0
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -150,19 +153,27 @@ class ActiveClock:
     def _tick(self) -> None:
         with self._lock:
             now = time.monotonic()
+            cpu_now = time.process_time()
             delta = now - self._last_tick
             if delta < 0:
                 delta = 0.0
             heartbeat_gap = now - self._last_heartbeat
+            cpu_delta = cpu_now - self._last_cpu
             self._last_tick = now
-            if heartbeat_gap > self._pause_gap:
-                # The sampler did not run for this interval, so the whole
-                # process was stopped (SIGSTOP, a frozen cgroup, or a system
-                # suspend).  The interval is not active time; charging it would
-                # let a pause consume the budget (and could time out the resumed
-                # process before its next line runs).
-                delta = 0.0
             self._last_heartbeat = now
+            self._last_cpu = cpu_now
+            if heartbeat_gap > self._pause_gap:
+                # The sampler did not run for this interval.  That is a
+                # process-wide stop (SIGSTOP, a frozen cgroup) only when the
+                # process consumed no CPU either; a thread holding the GIL in a
+                # C call (a large sort, a C extension) produces the same gap
+                # while it is executing, and that interval is active time.
+                if cpu_delta <= max(0.005, heartbeat_gap * 0.1):
+                    # The whole process was stopped, so the interval is not
+                    # active time; charging it would let a pause consume the
+                    # budget (and could time out the resumed process before its
+                    # next line runs).
+                    delta = 0.0
             if self.pid is not None and _is_stopped(self.pid):
                 return
             self._active += delta
@@ -262,6 +273,32 @@ def wait(proc: Any, timeout: Optional[float] = None, *, poll: float = DEFAULT_PO
         clock.close()
 
 
+def _partial_communicate_output(proc: Any) -> Tuple[Any, Any]:
+    """Best-effort partial pipes for a worker-owned ``communicate`` call.
+
+    ``Popen.communicate`` keeps the bytes it has already read in
+    ``_fileobj2output`` (one list per pipe), so a timeout raised by the
+    supervisor can report the same partial payload the stdlib would.  When that
+    CPython internal is absent the payload is unavailable and stays ``None``.
+    """
+    mapping = getattr(proc, "_fileobj2output", None)
+    if not isinstance(mapping, dict):
+        return None, None
+
+    def _joined(stream_name: str) -> Any:
+        stream = getattr(proc, stream_name, None)
+        chunks = mapping.get(stream) if stream is not None else None
+        if not chunks:
+            return None
+        try:
+            # Snapshot the list: the worker thread may append concurrently.
+            return b"".join(list(chunks))
+        except (TypeError, ValueError):
+            return None
+
+    return _joined("stdout"), _joined("stderr")
+
+
 def _communicate_without_input(proc: Any, limit: float) -> Tuple[Any, Any]:
     """Communicate with a process when no input must be written.
 
@@ -270,6 +307,7 @@ def _communicate_without_input(proc: Any, limit: float) -> Tuple[Any, Any]:
     """
     interval = max(0.01, DEFAULT_POLL_SECONDS)
     clock = ActiveClock(getattr(proc, "pid", None))
+    expired: Optional[subprocess.TimeoutExpired] = None
     try:
         while True:
             remaining = limit - clock.elapsed()
@@ -278,11 +316,26 @@ def _communicate_without_input(proc: Any, limit: float) -> Tuple[Any, Any]:
                 # report a timeout when communication still cannot finish.
                 try:
                     return proc.communicate(timeout=0)
-                except subprocess.TimeoutExpired:
-                    raise subprocess.TimeoutExpired(getattr(proc, "args", None), limit)
+                except subprocess.TimeoutExpired as exc:
+                    output = exc.output
+                    stderr = exc.stderr
+                    if output is None and expired is not None:
+                        output = expired.output
+                    if stderr is None and expired is not None:
+                        stderr = expired.stderr
+                    raise subprocess.TimeoutExpired(
+                        getattr(proc, "args", None),
+                        limit,
+                        output=output,
+                        stderr=stderr,
+                    ) from None
             try:
                 return proc.communicate(timeout=min(interval, remaining))
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
+                # Keep the last payload: the stdlib accumulates output across
+                # repeated communicate() calls, so re-raising with it preserves
+                # the partial bytes instead of reporting output=None.
+                expired = exc
                 continue
     finally:
         clock.close()
@@ -318,7 +371,13 @@ def _communicate_with_input(proc: Any, input: Any, limit: float) -> Tuple[Any, A
             if remaining <= 0:
                 if not worker.is_alive():
                     break
-                raise subprocess.TimeoutExpired(getattr(proc, "args", None), limit)
+                output, stderr = _partial_communicate_output(proc)
+                raise subprocess.TimeoutExpired(
+                    getattr(proc, "args", None),
+                    limit,
+                    output=output,
+                    stderr=stderr,
+                )
             worker.join(timeout=max(0.01, min(DEFAULT_POLL_SECONDS, remaining)))
         error = outcome.get("error")
         if error is not None:

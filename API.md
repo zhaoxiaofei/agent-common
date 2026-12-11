@@ -8,7 +8,7 @@ project directory is `agent-common` (hyphenated).
 import sys
 sys.path.insert(0, "/path/to/checkout/agent-common")
 
-from agent_common import chat, dsh_events, model_runtime, llm_retry, agent_cli, recovery
+from agent_common import chat, dsh_events, model_runtime, llm_retry, agent_cli, recovery, pausetime
 ```
 
 Every public function and callable method has a docstring with at least one

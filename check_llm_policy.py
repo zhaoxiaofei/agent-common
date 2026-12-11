@@ -309,11 +309,14 @@ def main() -> int:
         # Parse the wiring instead of searching for one exact spelling: a
         # comment/dead string used to satisfy the check while a valid alias
         # failed it.
+        # Every adapter must generate its DSH patch through the shared
+        # runtime; paper_model_agent.py used to be checked only for importing
+        # the runtime, so replacing its wrapper with a local copy still passed.
+        if not _uses_attribute(tree, aliases, "dsh_patch_text"):
+            problems.append("%s does not generate its DSH patch via common" % adapter)
         if name in ("paper_dots_agent.py", "paper_qwen_agent.py"):
             if not _uses_attribute(tree, aliases, "RETRY_SCHEDULE"):
                 problems.append("%s does not use the shared retry schedule" % adapter)
-            if not _uses_attribute(tree, aliases, "dsh_patch_text"):
-                problems.append("%s does not generate its DSH patch via common" % adapter)
 
     if problems:
         for problem in problems:

@@ -418,6 +418,61 @@ def _textual_endpoint_secret(text: str) -> str:
     return ""
 
 
+_DIAGNOSTIC_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
+#: One ``key=value`` / ``key: value`` assignment in free text (``api_key=...``,
+#: ``"client_secret": "..."`` or ``Authorization: Bearer ...``).  Which keys
+#: are credentials is decided by the same :func:`_credential_key` predicate the
+#: query splitter and the endpoint validator use, so a spelling cannot be a
+#: secret in one path and ordinary text in another.
+_FREE_TEXT_ASSIGNMENT_RE = re.compile(
+    r"(?i)(?<![\w.-])"
+    r"(?:(?P<quote>[\"'])(?P<quoted>[^\"'\n]{1,80})(?P=quote)"
+    r"|(?P<key>[A-Za-z0-9_.-]{1,80}))"
+    r"(?P<sep>\s*[:=]\s*)"
+)
+#: The scalar value that follows a free-text assignment key.
+_FREE_TEXT_VALUE_RE = re.compile(
+    r"(?i)(?:(?:bearer|basic)\s+)?"
+    r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;}{]+)"
+)
+
+
+def _redact_free_text_credentials(text: str) -> str:
+    """Mask credential assignments in a free-text model id or message.
+
+    Example: ``_redact_free_text_credentials("x client_secret=abc")`` returns
+    ``"x client_secret=<redacted>"``.
+
+    Counterexample: ``max_tokens=512`` is a generation counter, not a
+    credential; the name is not credential-shaped and stays readable.
+    """
+    rendered = str(text)
+    pieces: List[str] = []
+    position = 0
+    while True:
+        match = _FREE_TEXT_ASSIGNMENT_RE.search(rendered, position)
+        if match is None:
+            pieces.append(rendered[position:])
+            return "".join(pieces)
+        pieces.append(rendered[position : match.end()])
+        key = match.group("quoted") or match.group("key")
+        if _credential_key(key):
+            value = _FREE_TEXT_VALUE_RE.match(rendered, match.end())
+            if value is not None:
+                value_text = value.group(0)
+                if (
+                    value_text[:1] in ("'", '"')
+                    and value_text[-1:] == value_text[:1]
+                ):
+                    value_text = "%s<redacted>%s" % (value_text[0], value_text[0])
+                else:
+                    value_text = "<redacted>"
+                pieces.append(value_text)
+                position = value.end()
+                continue
+        position = match.end()
+
+
 def _redacted_endpoint_text(value: Optional[str]) -> Optional[str]:
     """Redact a URL-shaped or otherwise credential-bearing value.
 
@@ -434,8 +489,11 @@ def _redacted_endpoint_text(value: Optional[str]) -> Optional[str]:
         or endpoint_credentials(text)
         or _carries_unparsed_credential(text)
     ):
-        return redact_endpoint_url(text)
-    return value
+        text = redact_endpoint_url(text)
+    # A model id is free text too: ``api_key=...`` / ``Authorization: Bearer
+    # ...`` pasted into ``--agent-model`` is persisted by to_record() and the
+    # unknown-model error, so it needs the same assignment scan as a URL.
+    return _redact_free_text_credentials(text)
 
 
 def split_endpoint_credentials(url: str) -> Tuple[str, str]:
@@ -2031,6 +2089,23 @@ class _EndpointProbeError(Exception):
     """The endpoint's ``/models`` listing could not be read."""
 
 
+def _endpoint_models_url(base_url: str) -> str:
+    """The ``/models`` probe URL for a base that may carry a query.
+
+    A gateway can require a non-secret parameter (``api-version=2024``) on
+    every route, including discovery.  ``/models`` belongs to the path, so it
+    must be inserted before the query rather than appended to the query value.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(str(base_url or ""))
+    except ValueError:
+        return "%s/models" % str(base_url or "").rstrip("/")
+    path = parsed.path.rstrip("/") + "/models"
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, path, parsed.query, "")
+    )
+
+
 def _endpoint_catalog(base_url: str, api_key: str = "", timeout: float = 5.0) -> List[Dict[str, Any]]:
     """The endpoint's ``/models`` entries (an empty list when it exposes none).
 
@@ -2046,7 +2121,7 @@ def _endpoint_catalog(base_url: str, api_key: str = "", timeout: float = 5.0) ->
     if api_key:
         headers["Authorization"] = "Bearer %s" % api_key
     request = urllib.request.Request(
-        "%s/models" % base_url.rstrip("/"), headers=headers, method="GET"
+        _endpoint_models_url(base_url), headers=headers, method="GET"
     )
     try:
         # An explicit empty ProxyHandler keeps urllib's default environment
@@ -2171,20 +2246,11 @@ def _endpoint_request_key(
     return url_secret
 
 
-_DIAGNOSTIC_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
-_DIAGNOSTIC_CREDENTIAL_RE = re.compile(
-    r"(?i)\b(api[_-]?key|access[_-]?key|secret|token|password|passwd|"
-    r"authorization|signature|sig)\s*[:=]\s*[^\s,;]+"
-)
-
-
 def _diagnostic_model_id(value: Any, limit: int = 120) -> str:
     """One safe line for an endpoint-supplied model id in an error message."""
     text = _redacted_endpoint_text(str(value)) or ""
     text = _DIAGNOSTIC_CONTROL_RE.sub(" ", text).strip()
-    text = _DIAGNOSTIC_CREDENTIAL_RE.sub(
-        lambda match: "%s=<redacted>" % match.group(1), text
-    )
+    text = _redact_free_text_credentials(text)
     if len(text) > limit:
         text = text[: limit - 3].rstrip() + "..."
     return text
@@ -2223,7 +2289,7 @@ def resolve_endpoint_model(
     )
         try:
             entries = _endpoint_catalog(
-                endpoint_base(str(selection.model or "")), key
+                _normalized_patch_base_url(str(selection.model or "")), key
             )
         except _EndpointProbeError:
             # The caller named the model explicitly, so a probe failure only
@@ -2239,7 +2305,9 @@ def resolve_endpoint_model(
         selection, api_key, endpoint_api_key_env=endpoint_api_key_env
     )
     try:
-        entries = _endpoint_catalog(endpoint_base(str(selection.model or "")), key)
+        entries = _endpoint_catalog(
+            _normalized_patch_base_url(str(selection.model or "")), key
+        )
     except _EndpointProbeError as exc:
         return "", None, str(exc)
     # A listing that repeats one id names one model, not an ambiguity.  Keep
@@ -3171,11 +3239,12 @@ def selection_env(
         # explicit level the parent process applies, so a nested adapter cannot
         # silently fall back to the catalog default.
         env[AGENT_REASONING_EFFORT_ENV] = override
-    if selection is None or selection.model is None:
+    if selection is None:
         return env
-    settings = _provider_family_settings(
-        _effective_selection(selection, raw_model)
-    )
+    effective = _effective_selection(selection, raw_model)
+    if effective.model is None:
+        return env
+    settings = _provider_family_settings(effective)
     family = settings["family"]
     if family == "endpoint":
         # The caller named the variable the generated patch reads.  A real key
@@ -3459,6 +3528,26 @@ def dsh_patch_text(
     family = settings["family"]
     raw_info: Dict[str, Any] = {}
     raw_endpoint = bool(raw_model) and agent_model_is_endpoint(str(raw_model))
+    if raw_model and selection.model is not None and not selection.is_default:
+        # A named selection already fixes the provider family.  A raw model
+        # from a different known family cannot run on that harness (the same
+        # pair resolve_agent_selection rejects), so refuse it instead of
+        # emitting a provider/model pair that cannot work.  An unknown raw id
+        # is still a legitimate same-provider model override.
+        raw_known = normalize_agent_model(raw_model) in AGENT_MODELS
+        selection_known = normalize_agent_model(selection.model) in AGENT_MODELS
+        if raw_known and selection_known:
+            harness = selection.harness or agent_harness_for_model(selection.model)
+            if not agent_pair_supported(
+                harness, normalize_agent_model(raw_model)
+            ):
+                raise ConfigError(
+                    "--agent-harness %r cannot drive --agent-model %r"
+                    % (
+                        harness,
+                        _redacted_endpoint_text(str(raw_model)) or "",
+                    )
+                )
     if raw_model and (
         selection.is_default
         or selection.model is None
@@ -3999,10 +4088,13 @@ def claude_environment(
         Claude Code.
 
     Counterexample:
-        A GPT/Claude/endpoint selection returns ``{}``; the function does not
-        invent an Anthropic route for an unsupported family.  A raw http(s)
-        ``--model`` raises ``ConfigError`` because it is an endpoint, not a
-        Claude model id.
+        Without an explicit ``PAPER_AGENT_REASONING_EFFORT`` override, a
+        GPT/Claude/endpoint selection returns ``{}``; the function does not
+        invent an Anthropic route for an unsupported family.  With an explicit
+        override, a GPT/Claude selection still carries
+        ``CLAUDE_CODE_EFFORT_LEVEL`` because the documented override reaches
+        every family.  A raw http(s) ``--model`` raises ``ConfigError`` because
+        it is an endpoint, not a Claude model id.
     """
     if raw_model and agent_model_is_endpoint(str(raw_model)):
         raise ConfigError(
