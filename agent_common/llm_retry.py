@@ -342,18 +342,33 @@ def _merge_policy(document: Mapping[str, Any]) -> Dict[str, Any]:
     # generation, defeating load_policy's documented fallback.
     compaction = policy["compaction"]
     for key in ("compaction_retries", "max_overflow_retries"):
-        compaction[key] = int(compaction.get(key) or 0)
+        value = compaction.get(key)
+        # ``int(True)``/``int("2")`` accepted a malformed policy and silently
+        # changed the retry counts, bypassing load_policy's defaults fallback.
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(
+                "compaction.%s must be an integer, not %r" % (key, value)
+            )
+        compaction[key] = value
         if compaction[key] < 0:
             raise ValueError("compaction.%s must be non-negative" % key)
     if compaction.get("summarization_max_tokens") is not None:
-        compaction["summarization_max_tokens"] = int(
-            compaction["summarization_max_tokens"]
-        )
+        value = compaction["summarization_max_tokens"]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(
+                "compaction.summarization_max_tokens must be an integer, not %r"
+                % (value,)
+            )
+        compaction["summarization_max_tokens"] = value
         if compaction["summarization_max_tokens"] <= 0:
             raise ValueError("compaction.summarization_max_tokens must be positive")
-    compaction["compaction_stream_idle_timeout_ms"] = int(
-        compaction.get("compaction_stream_idle_timeout_ms") or 0
-    )
+    value = compaction.get("compaction_stream_idle_timeout_ms")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            "compaction.compaction_stream_idle_timeout_ms must be an integer, "
+            "not %r" % (value,)
+        )
+    compaction["compaction_stream_idle_timeout_ms"] = value
     if compaction["compaction_stream_idle_timeout_ms"] < 0:
         raise ValueError(
             "compaction.compaction_stream_idle_timeout_ms must be non-negative"

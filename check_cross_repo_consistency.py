@@ -293,12 +293,28 @@ def _redacted(value: Any) -> Any:
 
 _URL_PATTERN = re.compile(
     r"(?i)(?:[A-Za-z][A-Za-z0-9+.\-]*://|(?<![\w:/])//)[^\s'\"]+"
+    # A bare-userinfo endpoint in probe text (``user:pw@host``) has no scheme;
+    # requiring the colon keeps an e-mail address and ``mailto:`` out.
+    r"|(?<![\w:/@])[A-Za-z0-9._~%+\-]+:[^\s:@/]+@[A-Za-z0-9.\-]+"
+    r"(?::\d+)?(?:[/?#][^\s'\"]*)?"
+)
+
+#: Address-like URI schemes, not endpoint userinfo; ``_redacted_text`` must not
+#: truncate ``mailto:user@host`` just because the userinfo contains a colon.
+_OPAQUE_TEXT_SCHEME = re.compile(
+    r"(?i)^(?:mailto|tel|urn|data|news|sms|cid|mid|xmpp|sip|sips):"
 )
 
 
 def _redacted_text(text: str) -> str:
     """Redact credential-bearing URLs embedded in free-form probe output."""
-    return _URL_PATTERN.sub(lambda match: str(_redacted(match.group(0))), text)
+    def _replace(match: "re.Match[str]") -> str:
+        raw = match.group(0)
+        if _OPAQUE_TEXT_SCHEME.match(raw):
+            return raw
+        return str(_redacted(raw))
+
+    return _URL_PATTERN.sub(_replace, text)
 
 
 def main() -> int:

@@ -8,7 +8,7 @@ project directory is `agent-common` (hyphenated).
 import sys
 sys.path.insert(0, "/path/to/checkout/agent-common")
 
-from agent_common import chat, dsh_events, model_runtime, llm_retry, agent_cli, recovery, pausetime
+from agent_common import chat, dsh_events, model_runtime, llm_retry, agent_cli, recovery, pausetime, testperf
 ```
 
 Every public function and callable method has a docstring with at least one
@@ -234,3 +234,22 @@ such as GDP's heartbeat loop.
 Counterexample: do not compare `time.monotonic()` against a budget after
 `SIGSTOP`; the wall clock advances while the process is stopped.  Also pass
 `timeout=0`/`None` for "disabled", as the pipeline CLIs document.
+
+## `testperf` — shared test-runner speed helpers
+
+Standard-library-only helpers for the consumer repositories' parallel test
+runners: discover a tmpfs scratch root, cache measured per-task durations, and
+dispatch the longest tasks first.
+
+```python
+from agent_common import testperf
+
+root = testperf.point_tmpdir_at_scratch("GDP_TEST_TMPDIR", "GDP_TEST_KEEP_TMP")
+cache = testperf.durations_path("gdp", "GDP_TEST_DURATIONS")
+estimates = testperf.load_durations(cache)
+order = testperf.dispatch_order(["test_a.py", "test_b.py"], estimates)
+```
+
+Counterexample: do not commit a duration table to a repository; the estimates
+are per-machine and come only from the local cache.  A missing or corrupt cache
+loads as `{}` so the runner keeps its alphabetical order.

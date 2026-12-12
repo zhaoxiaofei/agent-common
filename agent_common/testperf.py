@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -199,8 +200,21 @@ def load_durations(path: Path) -> Dict[str, float]:
     if isinstance(doc, dict):
         for name, samples in doc.items():
             if isinstance(samples, list):
-                vals = [float(v) for v in samples
-                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0]
+                vals = []
+                for value in samples:
+                    if isinstance(value, bool) or not isinstance(
+                        value, (int, float)
+                    ):
+                        continue
+                    try:
+                        number = float(value)
+                    except (OverflowError, ValueError):
+                        # A 400-digit JSON integer is a corrupt sample, not a
+                        # reason to abort the run the docstring protects.
+                        continue
+                    if not math.isfinite(number) or number < 0:
+                        continue
+                    vals.append(number)
                 if vals:
                     out[str(name)] = median_of(vals)
     return out
@@ -222,6 +236,8 @@ def save_durations(path: Path, measured: Dict[str, Optional[float]],
     at all, so a timed-out task keeps its previous estimate.
     """
     path = Path(path)
+    if samples < 1:
+        raise ValueError("samples must be at least 1")
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(doc, dict):
@@ -231,20 +247,42 @@ def save_durations(path: Path, measured: Dict[str, Optional[float]],
     for name, secs in measured.items():
         if secs is None:
             continue
+        try:
+            number = float(secs)
+        except (OverflowError, TypeError, ValueError):
+            continue
+        if not math.isfinite(number) or number < 0:
+            # A non-finite sample is not valid JSON and must not become an
+            # infinite dispatch estimate; drop it like a corrupt cache entry.
+            continue
         kept = doc.get(name)
         if not isinstance(kept, list):
             kept = []
-        kept = [float(v) for v in kept
-                if isinstance(v, (int, float)) and not isinstance(v, bool)
-                and v >= 0][-samples + 1:]
-        kept.append(round(float(secs), 1))
+        previous = []
+        for value in kept:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            try:
+                previous_value = float(value)
+            except (OverflowError, ValueError):
+                continue
+            if math.isfinite(previous_value) and previous_value >= 0:
+                previous.append(previous_value)
+        # Keep the newest ``samples - 1`` previous values before appending the
+        # new one.  The old ``[-samples + 1:]`` evaluated to ``[0:]`` for
+        # samples=1, retaining the whole history instead of one value.
+        kept = previous[-(samples - 1):] if samples > 1 else []
+        kept.append(round(number, 1))
         doc[name] = kept
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(doc, indent=0, sort_keys=True), encoding="utf-8")
+        tmp.write_text(
+            json.dumps(doc, indent=0, sort_keys=True, allow_nan=False),
+            encoding="utf-8",
+        )
         os.replace(tmp, path)
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 

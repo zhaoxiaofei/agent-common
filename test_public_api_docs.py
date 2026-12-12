@@ -59,6 +59,16 @@ class PublicApiDocumentationTests(unittest.TestCase):
                     missing.append(f"{module.__name__}.{name}")
         self.assertEqual(missing, [], "undocumented public classes: %r" % missing)
 
+    def test_every_public_module_is_named_in_api_md(self):
+        """A new public module must not be undiscoverable in the API index."""
+        text = (Path(__file__).with_name("API.md")).read_text(encoding="utf-8")
+        missing = [
+            module.__name__.rsplit(".", 1)[-1]
+            for module in MODULES
+            if module.__name__.rsplit(".", 1)[-1] not in text
+        ]
+        self.assertEqual(missing, [], "modules missing from API.md: %r" % missing)
+
     def test_api_md_typical_flow_records_the_selection_with_to_record(self):
         # ``effective_agent_model`` takes an argv sequence, not an
         # AgentSelection; the documented flow must not raise TypeError.

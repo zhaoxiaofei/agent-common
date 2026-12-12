@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from agent_common import testperf
 
@@ -24,9 +25,20 @@ class TmpfsTests(unittest.TestCase):
     def test_a_plain_directory_is_not_tmpfs(self) -> None:
         """A directory on the checkout's own filesystem is not a tmpfs."""
         with tempfile.TemporaryDirectory() as tmp:
-            if testperf.is_tmpfs(Path("/dev/shm")) and testperf.is_tmpfs(Path(tmp)):
-                self.skipTest("the whole filesystem is tmpfs on this box")
+            # The behaviour under test is the temp directory itself.  Checking
+            # /dev/shm as well skipped a valid check when both were tmpfs and
+            # failed when only TMPDIR was tmpfs.
+            if testperf.is_tmpfs(Path(tmp)):
+                self.skipTest("the temp directory is on a tmpfs on this box")
             self.assertFalse(testperf.is_tmpfs(Path(tmp)))
+
+    def test_the_plain_directory_check_skips_only_on_its_own_path(self) -> None:
+        """F32: a tmpfs TMPDIR skips, and a non-tmpfs /dev/shm does not fail it."""
+        with mock.patch.object(testperf, "is_tmpfs", return_value=True):
+            with self.assertRaises(unittest.SkipTest):
+                TmpfsTests.test_a_plain_directory_is_not_tmpfs(self)
+        with mock.patch.object(testperf, "is_tmpfs", return_value=False):
+            TmpfsTests.test_a_plain_directory_is_not_tmpfs(self)
 
     def test_explicit_override_is_used_and_not_owned(self) -> None:
         """$<ENV> wins over tmpfs discovery, and the caller keeps the directory."""
@@ -83,6 +95,34 @@ class DurationCacheTests(unittest.TestCase):
                 testperf.save_durations(path, {"a": value}, samples=3)
             doc = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(doc["a"], [4.0, 5.0, 6.0])
+
+    def test_a_one_sample_window_keeps_only_the_newest_value(self) -> None:
+        """F02: ``samples=1`` must not retain the whole previous history."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "durations.json"
+            for value in (1.0, 2.0, 3.0):
+                testperf.save_durations(path, {"a": value}, samples=1)
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(doc["a"], [3.0])
+
+    def test_an_impossible_sample_window_is_rejected(self) -> None:
+        """F02: a zero window has no meaningful "newest" value."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                testperf.save_durations(Path(tmp) / "durations.json", {"a": 1.0}, samples=0)
+
+    def test_non_finite_and_oversized_samples_are_ignored(self) -> None:
+        """F03: a corrupt cache never aborts and never yields an infinite estimate."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "durations.json"
+            path.write_text('{"a": [1e400]}', encoding="utf-8")
+            self.assertEqual(testperf.load_durations(path), {})
+            path.write_text('{"a": [' + "9" * 400 + "]}", encoding="utf-8")
+            self.assertEqual(testperf.load_durations(path), {})
+            testperf.save_durations(path, {"a": 1.0})
+            self.assertEqual(testperf.load_durations(path), {"a": 1.0})
+            testperf.save_durations(path, {"a": float("inf"), "b": float("nan")})
+            self.assertEqual(testperf.load_durations(path), {"a": 1.0})
 
     def test_a_missing_or_broken_cache_is_empty(self) -> None:
         """A corrupt cache must never abort a run."""

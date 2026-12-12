@@ -355,12 +355,36 @@ def _query_pairs(query: str) -> list:
         return []
 
 
+def _textual_userinfo_is_credential(text: str) -> bool:
+    """Whether textual userinfo in ``text`` is credential-shaped.
+
+    A plain ``@`` is not enough: ``meta-llama@3-8b`` is a legal model id and
+    ``user@host`` is an e-mail address, so only a colon-password spelling
+    (``user:pw@host``) or a value that is URL-shaped (``//user@host`` or
+    ``http:/user@host``) names endpoint userinfo.  A bare-username gateway
+    token is still split out by :func:`split_endpoint_credentials`; this
+    predicate only decides whether a persisted model label must be redacted.
+    """
+    value = str(text or "")
+    authority = _textual_authority(value)
+    if "@" not in authority:
+        return False
+    userinfo = authority.rsplit("@", 1)[0]
+    if ":" in userinfo:
+        return True
+    return (
+        value.startswith("//")
+        or "://" in value
+        or re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*:/", value) is not None
+    )
+
+
 def _carries_unparsed_credential(text: str) -> bool:
     """Detect userinfo/credential query textually when ``urlsplit`` fails."""
     value = str(text or "")
     without_fragment, _separator, fragment = value.partition("#")
     _before_query, _, query = without_fragment.partition("?")
-    if "@" in _textual_authority(without_fragment):
+    if _textual_userinfo_is_credential(without_fragment):
         return True
     # A fragment is not sent by the generated patch, but it is still part of
     # the persisted record/repr value.  ``foo#api_key=SECRET`` parsed as a
@@ -473,6 +497,34 @@ def _redact_free_text_credentials(text: str) -> str:
         position = match.end()
 
 
+#: A Bearer/Basic token pasted as a bare string (``Bearer SECRET123``).
+_BEARER_TOKEN_RE = re.compile(
+    r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{6,})"
+)
+
+
+def _redact_bearer_token(match: "re.Match[str]") -> str:
+    """Mask a credential-shaped Bearer/Basic token, never ordinary prose."""
+    token = match.group(2)
+    prose_word = token.isalpha() and token.islower()
+    if match.group(1).lower() == "bearer" and not prose_word:
+        # "Bearer" names a credential scheme far more often than an English
+        # adjective, so a non-lowercase word after it is treated as a token.
+        # This is the same rule as recovery._redact_bearer: a short alphabetic
+        # or all-uppercase token must not leak from a prep-object repr when the
+        # recovered report already masks it.
+        return "%s <redacted>" % match.group(1)
+    credential_shaped = (
+        any(not character.isalnum() for character in token)
+        or any(character.isdigit() for character in token)
+        or (_credential_key(token) and not token.islower())
+        or (len(token) >= 16 and not (token.islower() or token.isupper()))
+    )
+    if not credential_shaped:
+        return match.group(0)
+    return "%s <redacted>" % match.group(1)
+
+
 def _redacted_endpoint_text(value: Optional[str]) -> Optional[str]:
     """Redact a URL-shaped or otherwise credential-bearing value.
 
@@ -493,7 +545,8 @@ def _redacted_endpoint_text(value: Optional[str]) -> Optional[str]:
     # A model id is free text too: ``api_key=...`` / ``Authorization: Bearer
     # ...`` pasted into ``--agent-model`` is persisted by to_record() and the
     # unknown-model error, so it needs the same assignment scan as a URL.
-    return _redact_free_text_credentials(text)
+    text = _redact_free_text_credentials(text)
+    return _BEARER_TOKEN_RE.sub(_redact_bearer_token, text)
 
 
 def split_endpoint_credentials(url: str) -> Tuple[str, str]:
@@ -640,7 +693,11 @@ def _credential_key(name: Any) -> bool:
     compact = "".join(character for character in text if character.isalnum())
     if compact in _CREDENTIAL_KEY_NAMES:
         return True
-    normalized = text.replace("-", "_").replace(" ", "_")
+    # Dotted and slashed spellings (``db.password``, ``db/password``) name the
+    # same field as ``db_password``; normalising only ``-``/space missed them.
+    normalized = text
+    for separator in ("-", " ", ".", "/"):
+        normalized = normalized.replace(separator, "_")
     return normalized.endswith(_CREDENTIAL_KEY_SUFFIXES)
 
 
@@ -684,7 +741,7 @@ def endpoint_credentials(url: str) -> str:
     # still carries a credential that must be rejected/redacted.  Only consult
     # the textual fallback when there is no parsed authority: for a well-formed
     # URL an ``@`` in the first path segment is a path character, not userinfo.
-    if not parsed.netloc and "@" in _textual_authority(str(url or "")):
+    if not parsed.netloc and _textual_userinfo_is_credential(str(url or "")):
         return "userinfo"
     for key, _value in _query_pairs(parsed.query):
         if _credential_key(key):
@@ -3023,6 +3080,41 @@ def _normalized_family(selection: AgentSelection) -> str:
     return str((AGENT_MODELS.get(key) or {}).get("family") or "")
 
 
+def _reject_cross_family_raw_model(
+    selection: AgentSelection, raw_model: Optional[str]
+) -> None:
+    """Refuse a known raw model from another family than the named selection.
+
+    ``agent_pair_supported`` only asks whether the *harness* can drive the raw
+    model; every catalog model is reachable from dsh, so a qwen selection plus
+    a DeepSeek raw id passed that guard and was then emitted under the Qwen
+    provider/baseURL/limits.  A raw id from a different known family names a
+    different provider, so the pair cannot work.  An unknown raw id stays a
+    legitimate same-provider override, and the config-owned sentinel has no
+    family to compare.
+    """
+    if not raw_model or selection.model is None or selection.is_default:
+        return
+    text = str(raw_model)
+    if agent_model_is_endpoint(text):
+        return
+    raw_info = AGENT_MODELS.get(normalize_agent_model(text)) or {}
+    raw_family = str(raw_info.get("family") or "")
+    selection_family = _normalized_family(selection)
+    if raw_family and selection_family and raw_family != selection_family:
+        raise ConfigError(
+            "--agent-model %r belongs to the %s family, but the selected model "
+            "%r is in the %s family; a cross-family raw override cannot use "
+            "that provider route"
+            % (
+                _redacted_endpoint_text(text) or "",
+                raw_family,
+                _redacted_endpoint_text(selection.model) or "",
+                selection_family,
+            )
+        )
+
+
 def _effective_selection(
     selection: AgentSelection, raw_model: Optional[str]
 ) -> AgentSelection:
@@ -3534,6 +3626,7 @@ def dsh_patch_text(
         # pair resolve_agent_selection rejects), so refuse it instead of
         # emitting a provider/model pair that cannot work.  An unknown raw id
         # is still a legitimate same-provider model override.
+        _reject_cross_family_raw_model(selection, raw_model)
         raw_known = normalize_agent_model(raw_model) in AGENT_MODELS
         selection_known = normalize_agent_model(selection.model) in AGENT_MODELS
         if raw_known and selection_known:
@@ -3879,6 +3972,7 @@ def codex_provider_args(
         raise ConfigError(
             "a custom --agent-model endpoint cannot run on gpt-codex; use dsh"
         )
+    _reject_cross_family_raw_model(selection, raw_model)
     if selection.model is None or selection.is_default:
         inferred = None
         if raw_model and agent_model_is_endpoint(str(raw_model)):
@@ -3901,14 +3995,20 @@ def codex_provider_args(
                     prep_json=selection.prep_json,
                 )
         if inferred is None:
-            # The CLI owns the model, but an explicit level still reaches codex:
-            # `-c model_reasoning_effort` does not depend on the model id.
+            # The CLI owns the provider, but an explicit ``--model`` still has
+            # to reach Codex.  Returning only the effort override (or ``[]``)
+            # silently kept the profile's configured model, so a config-owned
+            # selection ignored the operator's raw id while the equivalent
+            # named selection passed it through.  Emit the raw id without
+            # forcing a provider: the config-owned profile chooses that.
             effort = reasoning_effort_override()
-            return (
-                ["-c", _codex_config("model_reasoning_effort", effort)]
-                if effort
-                else []
-            )
+            values: List[str] = []
+            model = _redacted_endpoint_text(raw_model)
+            if model:
+                values.append(_codex_config("model", model))
+            if effort:
+                values.append(_codex_config("model_reasoning_effort", effort))
+            return [item for pair in (["-c", value] for value in values) for item in pair]
         selection = inferred
     settings = _provider_family_settings(selection)
     family = settings["family"]
@@ -4105,6 +4205,7 @@ def claude_environment(
         # selection" behaviour.
         effort = _claude_code_effort(reasoning_effort_override())
         return {"CLAUDE_CODE_EFFORT_LEVEL": effort} if effort else {}
+    _reject_cross_family_raw_model(selection, raw_model)
     if selection.model is None or selection.is_default:
         # The sentinel/legacy shape still honours a raw catalog model: build
         # the same inferred selection dsh_patch_text/codex_provider_args use,
@@ -4231,9 +4332,14 @@ def effective_agent_model(cmd: Sequence[Any]) -> Dict[str, Any]:
 
     if "--endpoint" in argv:
         model_name = _arg("--model-name") or "default"
+        endpoint = _arg("--endpoint")
+        # A live URL may carry userinfo or a query secret when the caller
+        # disabled REJECT_ENDPOINT_CREDENTIALS; the record must say a credential
+        # reached the endpoint even though the value itself is redacted.
+        _safe_endpoint, endpoint_secret = split_endpoint_credentials(endpoint)
         return {
             "name": redact_endpoint_url(model_name),
-            "endpoint": redact_endpoint_url(_arg("--endpoint")),
+            "endpoint": redact_endpoint_url(endpoint),
             "harness": _arg("--harness", "dsh"),
             # The record is secret-free: report only whether a key reached the
             # command, never its value.
@@ -4241,6 +4347,7 @@ def effective_agent_model(cmd: Sequence[Any]) -> Dict[str, Any]:
                 _arg("--api-key")
                 or _arg("--agent-model-api-key")
                 or _env(AGENT_MODEL_API_KEY_ENV)
+                or endpoint_secret
             ),
             "source": "--agent-model(custom endpoint)/--agent-model-api-key",
         }
@@ -4251,6 +4358,14 @@ def effective_agent_model(cmd: Sequence[Any]) -> Dict[str, Any]:
         record_model = _redacted_endpoint_text(model)
         canonical = normalize_agent_model(model)
         info = AGENT_MODELS.get(canonical) or {}
+        # A plain @-containing model id is a model id (F35), not userinfo:
+        # ``split_endpoint_credentials`` still treats a bare username as a
+        # secret when it splits an endpoint URL, so only consult it for an
+        # endpoint-shaped value.  Otherwise the record would preserve the id
+        # and simultaneously claim a credential reached the command.
+        model_secret = ""
+        if agent_model_is_endpoint(model) or endpoint_credentials(model):
+            _safe_model, model_secret = split_endpoint_credentials(model)
         return {
             "name": record_model,
             "id": info.get("id") or record_model,
@@ -4259,6 +4374,7 @@ def effective_agent_model(cmd: Sequence[Any]) -> Dict[str, Any]:
                 _arg("--api-key")
                 or _arg("--agent-model-api-key")
                 or _env(AGENT_MODEL_API_KEY_ENV)
+                or model_secret
             ),
             "source": "--agent-model/--agent-harness",
         }
@@ -4364,10 +4480,27 @@ def redact_prep_object(
                         )
                 return result
             if isinstance(value, list):
+                if (
+                    len(value) == 2
+                    and isinstance(value[0], str)
+                    and isinstance(value[1], str)
+                    and _credential_key(value[0])
+                ):
+                    # A header pair names its credential in the first element
+                    # (``["Authorization", "Bearer ..."]``); the value itself
+                    # has no credential-looking key to trigger the dict path.
+                    return [value[0], "[REDACTED]"]
                 return [
                     redact_prep_object(item, _seen=seen, _depth=_depth + 1)
                     for item in value
                 ]
+            if (
+                len(value) == 2
+                and isinstance(value[0], str)
+                and isinstance(value[1], str)
+                and _credential_key(value[0])
+            ):
+                return (value[0], "[REDACTED]")
             return tuple(
                 redact_prep_object(item, _seen=seen, _depth=_depth + 1)
                 for item in value

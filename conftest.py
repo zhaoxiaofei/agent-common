@@ -22,3 +22,21 @@ _HERE = Path(__file__).resolve().parent
 _RUN_ROOTS = ("debug_runs", "tmp", "results", "logs")
 
 collect_ignore = [name for name in _RUN_ROOTS if (_HERE / name).is_dir()]
+
+
+def pytest_ignore_collect(collection_path, config):
+    """Ignore a run tree even when pytest is pointed at it explicitly.
+
+    ``collect_ignore`` only prunes the walk from the root; ``pytest
+    --collect-only debug_runs`` still collected the copied, unimportable tests
+    and exited 2.  This hook applies the same rule to an explicit argument.
+    """
+    try:
+        resolved = Path(collection_path).resolve()
+    except OSError:
+        return False
+    for name in _RUN_ROOTS:
+        root = (_HERE / name).resolve()
+        if resolved == root or root in resolved.parents:
+            return True
+    return False

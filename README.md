@@ -19,6 +19,7 @@ agent_common/                 the import package (underscores)
   agent_cli.py                dsh argv construction (GDP + paper-refine)
   recovery.py                 severity tiers, recovery records/journal and fail-tier policy
   pausetime.py                pause-aware command waits (SIGSTOP/SIGCONT excluded)
+  testperf.py                 shared tmpfs scratch and longest-first duration cache
 check_*.py                    cross-repo consistency checks
 test_llm_retry.py             retry-policy tests
 ```
@@ -175,3 +176,7 @@ policy — was modified locally.
   shape, the incremental JSONL journal with its documented fallback, the
   `MarkdownReport` commit/run renderer, and the strict `--fail-tier` policy.
   Both consumer repositories use it as the single diagnostic contract.
+* `testperf.py` — standard-library-only speed helpers for the parallel test
+  runners: tmpfs scratch discovery (`point_tmpdir_at_scratch`), the per-machine
+  duration cache (`load_durations`/`save_durations`) and longest-first
+  dispatch (`dispatch_order`).

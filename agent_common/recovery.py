@@ -19,6 +19,7 @@ routine; no tier is inherently unrecoverable.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as _dt
 import json
@@ -31,6 +32,11 @@ import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+try:  # POSIX advisory locking; the in-process lock still covers non-POSIX hosts.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Ordered severity taxonomy
@@ -137,7 +143,11 @@ def _credential_key(name: Any) -> bool:
     compact = "".join(character for character in text if character.isalnum())
     if compact in _CREDENTIAL_KEY_NAMES:
         return True
-    normalized = text.replace("-", "_").replace(" ", "_")
+    # Dotted and slashed spellings (``db.password``, ``db/password``) name the
+    # same field as ``db_password``; normalising only ``-``/space missed them.
+    normalized = text
+    for separator in ("-", " ", ".", "/"):
+        normalized = normalized.replace(separator, "_")
     return normalized.endswith(_CREDENTIAL_KEY_SUFFIXES)
 
 
@@ -165,14 +175,23 @@ _URL_RE = re.compile(
     r"|(?<![\w:/])[A-Za-z][A-Za-z0-9+.\-]*:/)"
     r"[^\s'\"<>]+"
     # A bare-userinfo endpoint in free text (``user:pw@host/v1``) still
-    # carries a password.  It needs a path, so an e-mail address and a
-    # ``mailto:user@host`` value are not matched.
+    # carries a password.  The colon is mandatory, so an e-mail address and a
+    # ``mailto:user@host`` value are not matched.  The path/query/fragment is
+    # optional: ``user:pw@host``, ``user:pw@host:8080`` and the query form all
+    # leaked before.
     r"|(?<![\w:/@])[A-Za-z0-9._~%+\-]+:[^\s:@/]+@[A-Za-z0-9.\-]+"
-    r"(?::\d+)?/[^\s'\"<>]*"
+    r"(?::\d+)?(?:[/?#][^\s'\"<>]*)?"
     r")"
 )
 _BEARER_RE = re.compile(
     r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{6,})"
+)
+
+#: URI schemes whose ``scheme:user@host`` spelling is an address, not
+#: endpoint userinfo.  Kept small and explicit so a bare password form
+#: (``user:pw@host``) is still treated as a credential.
+_OPAQUE_URI_SCHEMES = frozenset(
+    {"mailto", "tel", "urn", "data", "news", "sms", "cid", "mid", "xmpp", "sip", "sips"}
 )
 
 
@@ -220,7 +239,10 @@ def _looks_url_shaped(text: str) -> bool:
     """Whether masking userinfo on ``text`` cannot mangle ordinary prose.
 
     An e-mail address (``user@host``) has no path and stays untouched; a
-    scheme-relative, one-slash or bare-userinfo endpoint does not.
+    scheme-relative, one-slash or bare-userinfo endpoint does not.  A bare
+    userinfo without a path (``user:pw@host``) carries a password too, but the
+    colon requirement keeps ``mailto:user@host`` and other opaque URI schemes
+    unmangled.
     """
     value = str(text)
     if "://" in value or value.startswith("//"):
@@ -228,10 +250,16 @@ def _looks_url_shaped(text: str) -> bool:
     if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*:/", value):
         return True
     if "@" in value:
-        _userinfo, _separator, rest = value.rpartition("@")
-        # A bare-userinfo endpoint carries a path after the host; an e-mail
-        # address or a ``mailto:user@host`` value does not, so leave it alone.
+        userinfo, _separator, rest = value.rpartition("@")
+        # A bare-userinfo endpoint carries a path after the host; a no-path
+        # password form is recognised by the colon in the userinfo.
         if "/" in rest:
+            return True
+        scheme = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*):", value)
+        if ":" in userinfo and not (
+            scheme is not None
+            and scheme.group(1).lower() in _OPAQUE_URI_SCHEMES
+        ):
             return True
     # A scheme-less value with a credential in its query or fragment
     # (``foo?api_key=SECRET``) is still a credential-bearing URL.
@@ -466,7 +494,11 @@ def tier_rank(value: Any) -> int:
         raise FailTierError("tier rank must be 0..4, got %r" % (value,))
     if isinstance(value, str):
         text = value.strip()
-        if text.isdigit():
+        # ``str.isdigit()`` is true for superscript/circled digits that ``int``
+        # cannot parse, so ``--fail-tier ³`` raised a raw ValueError instead of
+        # the documented FailTierError.  ``isdecimal`` is exactly the set
+        # ``int`` accepts as a radix-10 spelling.
+        if text.isdecimal():
             number = int(text)
             if number in TIER_NAMES:
                 return number
@@ -891,7 +923,9 @@ class RecoveryRecord:
             "remaining_uncertainty": self.remaining_uncertainty,
             "human_review": bool(self.human_review),
             "output_effects": self.output_effects,
-            "context": dict(self.context),
+            # ``context`` is caller-supplied and may hold a set/Path that
+            # ``json.dumps`` rejects; to_dict promises JSON-ready output.
+            "context": _json_safe(dict(self.context)),
         }
         payload["formatted"] = format_diagnostic(
             self.tier, self.code, self.failure or self.operation
@@ -1022,14 +1056,19 @@ def record_sequence(item: Any) -> int:
         return 0
 
 
-def _json_safe(value: Any, _seen: Optional[set] = None) -> Any:
+def _json_safe(value: Any, _seen: Optional[set] = None, _depth: int = 0) -> Any:
     """Convert an arbitrary value to something ``json.dumps`` can serialize.
 
     A diagnostic context may carry a ``Path``, a set or a caller object.  The
     journal promises a failed write never raises, and a raw ``TypeError`` from
     ``json.dumps`` violated that promise; non-JSON values are converted instead
-    of aborting the incident path.
+    of aborting the incident path.  A deeply nested (or hostile) value is
+    truncated at the redaction depth bound: unbounded recursion raised
+    ``RecursionError``, which neither the journal's fallback nor its caller
+    expects.
     """
+    if _depth > _MAX_REDACT_DEPTH:
+        return "<truncated>"
     if value is None or isinstance(value, (str, int, bool)):
         return value
     if isinstance(value, float):
@@ -1045,7 +1084,8 @@ def _json_safe(value: Any, _seen: Optional[set] = None) -> Any:
         seen.add(marker)
         try:
             return {
-                str(key): _json_safe(item, seen) for key, item in value.items()
+                str(key): _json_safe(item, seen, _depth + 1)
+                for key, item in value.items()
             }
         finally:
             seen.discard(marker)
@@ -1055,7 +1095,7 @@ def _json_safe(value: Any, _seen: Optional[set] = None) -> Any:
             return "<cycle>"
         seen.add(marker)
         try:
-            return [_json_safe(item, seen) for item in value]
+            return [_json_safe(item, seen, _depth + 1) for item in value]
         finally:
             seen.discard(marker)
     if isinstance(value, Path):
@@ -1231,13 +1271,18 @@ class RecoveryJournal:
                     ),
                 )
                 payload["event_id"] = replacement
+                # ``records`` sorts by sequence; leaving the stale sequence
+                # made the reassigned event sort before records it follows.
+                match = re.search(r"-(\d+)$", str(replacement))
+                if match is not None:
+                    payload["sequence"] = int(match.group(1))
             if payload.get("event_id"):
                 self._event_ids.add(str(payload["event_id"]))
             try:
                 self.directory.mkdir(parents=True, exist_ok=True)
                 self._append_line(self.events_path, payload)
                 return True
-            except (OSError, TypeError, ValueError) as exc:
+            except (OSError, TypeError, ValueError, RecursionError) as exc:
                 self.pending.append(payload)
                 self._record_audit_error("JOURNAL_WRITE_FAILED", exc)
                 return self._write_fallback(payload)
@@ -1261,7 +1306,7 @@ class RecoveryJournal:
             self.fallback_directory.mkdir(parents=True, exist_ok=True)
             self._append_line(self.fallback_directory / self.filename, payload)
             return True
-        except (OSError, TypeError, ValueError) as exc:
+        except (OSError, TypeError, ValueError, RecursionError) as exc:
             self._record_audit_error("JOURNAL_FALLBACK_FAILED", exc)
             return False
 
@@ -1463,6 +1508,37 @@ def _neutralize_markers(text: str) -> str:
     )
 
 
+#: Serialises every MarkdownReport read-modify-write in this process.  The
+#: class preserves earlier runs in one shared file, so two concurrent
+#: finalizers must not both read the old text and then overwrite each other.
+_REPORT_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _report_write_lock(path: Path):
+    """Hold the process lock and, where POSIX, a sibling-file ``flock``."""
+    with _REPORT_LOCK:
+        handle = None
+        if fcntl is not None:
+            try:
+                handle = open(str(path) + ".lock", "a+", encoding="utf-8")
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except OSError:
+                # A missing/unwritable directory is reported by ``_write``;
+                # the in-process lock still protects concurrent callers.
+                if handle is not None:
+                    handle.close()
+                handle = None
+        try:
+            yield
+        finally:
+            if handle is not None:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                finally:
+                    handle.close()
+
+
 class MarkdownReport:
     """A markdown report that preserves earlier runs and delimits each run.
 
@@ -1513,7 +1589,6 @@ class MarkdownReport:
         Counterexample: a body without the managed markers is still wrapped;
         callers must not supply their own section markers.
         """
-        text = self.read() or "# %s\n" % self.title
         if not isinstance(run_id, str) or not _RUN_ID_RE.match(run_id):
             raise RecoveryPolicyError(
                 "run id %r is not a safe report section identifier" % (run_id,)
@@ -1525,13 +1600,21 @@ class MarkdownReport:
         start = _SECTION_START % run_id
         end = _SECTION_END % run_id
         section = "%s\n%s\n%s" % (start, body.rstrip(), end)
-        if start in text and end in text:
-            head, rest = text.split(start, 1)
-            _old, tail = rest.split(end, 1)
-            text = head + section + tail
-        else:
-            text = text.rstrip() + "\n\n" + section + "\n"
-        return self._write(text)
+        with _report_write_lock(self.path):
+            text = self.read() or "# %s\n" % self.title
+            start_index = text.find(start)
+            end_index = (
+                text.find(end, start_index + len(start))
+                if start_index != -1
+                else -1
+            )
+            if start_index != -1 and end_index != -1:
+                # Both markers must be ordered; a hand-edited report whose end
+                # marker precedes its start marker used to raise ValueError.
+                text = text[:start_index] + section + text[end_index + len(end):]
+            else:
+                text = text.rstrip() + "\n\n" + section + "\n"
+            return self._write(text)
 
     def mark_interrupted(self, active_run_id: str) -> int:
         """Mark other still-``IN PROGRESS`` sections as interrupted.
@@ -1542,30 +1625,39 @@ class MarkdownReport:
         Counterexample: finalized sections are never rewritten; their recorded
         status is history.
         """
-        try:
-            text = self.read()
-        except ReportWriteError:
-            return 0
-        if not text:
-            return 0
-        marker = "Status: **IN PROGRESS**"
-        replacement = "Status: **INTERRUPTED** (the process ended before finalizing this run)"
-        changed = 0
-        for run_id in re.findall(r"<!-- recovery-run:([^ ]+) -->", text):
-            if run_id == active_run_id:
-                continue
-            start = _SECTION_START % run_id
-            end = _SECTION_END % run_id
-            if start not in text or end not in text:
-                continue
-            head, rest = text.split(start, 1)
-            section, tail = rest.split(end, 1)
-            if marker in section:
-                text = head + start + section.replace(marker, replacement) + end + tail
-                changed += 1
-        if changed:
-            self._write(text)
-        return changed
+        with _report_write_lock(self.path):
+            try:
+                text = self.read()
+            except ReportWriteError:
+                return 0
+            if not text:
+                return 0
+            marker = "Status: **IN PROGRESS**"
+            replacement = "Status: **INTERRUPTED** (the process ended before finalizing this run)"
+            changed = 0
+            for run_id in re.findall(r"<!-- recovery-run:([^ ]+) -->", text):
+                if run_id == active_run_id:
+                    continue
+                start = _SECTION_START % run_id
+                end = _SECTION_END % run_id
+                start_index = text.find(start)
+                if start_index == -1:
+                    continue
+                end_index = text.find(end, start_index + len(start))
+                if end_index == -1:
+                    continue
+                section = text[start_index + len(start):end_index]
+                if marker in section:
+                    text = (
+                        text[:start_index + len(start)]
+                        + section.replace(marker, replacement)
+                        + end
+                        + text[end_index + len(end):]
+                    )
+                    changed += 1
+            if changed:
+                self._write(text)
+            return changed
 
     def _write(self, text: str) -> Path:
         try:
@@ -1765,6 +1857,14 @@ class RecoveryController:
         the audit; only incidents and their recoveries belong here.
         """
         with self._lock:
+            threshold_stop = self.policy.exceeds(diagnostic)
+            if threshold_stop:
+                # ``terminated`` is the documented outcome for a diagnostic
+                # above the fail tier.  Persisting the caller's default
+                # ``recorded`` made a policy stop indistinguishable from an
+                # ordinary incident in the durable audit.
+                outcome = "terminated"
+                human_review = True
             if self.journal is not None:
                 # The journal seeds its counter from records an earlier
                 # process already wrote; the record's sequence must match the
@@ -1828,7 +1928,7 @@ class RecoveryController:
                 self.report_callback(self)
             except Exception:  # report failures are themselves handled by the caller
                 pass
-        if self.policy.exceeds(diagnostic):
+        if threshold_stop:
             raise ThresholdExceeded(diagnostic, self.policy.fail_tier, self.exit_code)
         return record
 
@@ -2334,7 +2434,7 @@ def render_run_markdown(
         "- Finished: %s" % (finished_at or "not recorded"),
         "- Command: %s" % _inline_code(_one_line(command or "not recorded")),
     ]
-    config = redact_value(dict(configuration or {}))
+    config = _json_safe(redact_value(dict(configuration or {})))
     if config:
         lines.append(
             "- Configuration: %s"
@@ -2367,7 +2467,7 @@ def render_run_markdown(
             lines.append(item.to_markdown(index=index))
             lines.append("")
     if summary:
-        lines.extend(["### Run summary", "", "```json", json.dumps(redact_value(dict(summary)), indent=2, sort_keys=True), "```", ""])
+        lines.extend(["### Run summary", "", "```json", json.dumps(_json_safe(redact_value(dict(summary))), indent=2, sort_keys=True), "```", ""])
     return "\n".join(lines).rstrip() + "\n"
 
 
