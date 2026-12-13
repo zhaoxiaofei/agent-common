@@ -28,6 +28,7 @@ checks:
 	@$(PYTHON) check_model_catalog.py
 	@$(PYTHON) check_llm_policy.py
 	@$(PYTHON) check_test_growth.py
+	@$(PYTHON) check_repo_commits.py
 
 test:
 	@mkdir -p $(TMPDIR)

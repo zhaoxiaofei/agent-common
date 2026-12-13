@@ -15,6 +15,7 @@ agent_common/                 the import package (underscores)
   credential_names.json       that vocabulary, as data
   endpoint.py                 endpoint URLs: credential splitting, record redaction
   catalog.py                  model_catalog.json validation and the table overlay
+  components.py               repo-commits.json: every repo's commit + the copy's U-ID
   model_runtime.py            selection, providers and the harness patchers
   model_catalog.json          canonical model-capacity catalog
   llm_policy.json             canonical per-LLM-call retry / dual-key policy
@@ -30,6 +31,15 @@ Makefile                      make check / make sync-check
 check_*.py                    canonical data checks and the release cross-check
 tests/test_*.py               the suite; `make check` discovers it from the repo root
 ```
+
+## A copy names its components
+
+`components.py` builds `repo-commits.json` at the top level of a copy: one row per
+repository (the root and every submodule) with its commit and dirty flag, plus a
+`copy_id` that identifies the copy itself and survives rewrites.  It is written at
+freeze time and never inside `agent-common/` (a digest-covered directory);
+`check_repo_commits.py` fails a checkout whose manifest no longer matches git, and
+skips one that has no manifest.
 
 ## The suite is measured, not appended
 

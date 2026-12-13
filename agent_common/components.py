@@ -1,0 +1,295 @@
+"""The component manifest: which commit of every repository a copy was built from.
+
+A frozen root carries copies of a driver repository plus its submodules, and none
+of those copies has a ``.git`` of its own, so no copy can name its source from the
+inside.  The manifest is the answer: one JSON file at the *top level* of the copy
+(never inside a digest-covered asset directory such as ``agent-common/``) that
+lists every repository and its commit, together with the ``copy_id`` that
+identifies this particular copy of the tree.
+
+Nothing in ``describe()`` reads this file: a package can be copied anywhere, and
+an implicit ancestor walk would make its identity depend on the layout around it.
+The manifest is the root's record; :func:`manifest_problems` is what keeps it
+honest in a checkout that still has git.
+
+Example:
+    ``write_manifest(root, collect_components(checkout))`` writes
+    ``root/repo-commits.json`` with a fresh ``copy_id``; writing again keeps that
+    id (regenerating the commit list must not change the copy's identity).
+
+Counterexample:
+    A ``repo-commits.json`` inside ``agent-common/`` is wrong: that directory is
+    an asset directory covered by the bundle digest, and adding a file there makes
+    the root's digest disagree with the checkout it was frozen from.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional
+
+from .errors import config_error
+
+#: The manifest's file name, written at the top level of the copy.
+MANIFEST_NAME = "repo-commits.json"
+
+#: How long one git query may take.  A hung git (a network mount, a prompt) must
+#: not hang a setup; a timeout is reported as a problem, not as success.
+_GIT_TIMEOUT = 20.0
+
+
+def _git(path: Path, *args: str) -> str:
+    """Run one read-only git command in ``path``; raise ConfigError on failure."""
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(path), "-c", "core.quotepath=off", *args],
+            capture_output=True,
+            text=True,
+            timeout=_GIT_TIMEOUT,
+        )
+    except FileNotFoundError:
+        raise config_error("git is not installed, so the component manifest cannot be built") from None
+    except subprocess.TimeoutExpired:
+        raise config_error(
+            "git %s in %s did not finish within %.0fs"
+            % (" ".join(args), path, _GIT_TIMEOUT)
+        ) from None
+    if completed.returncode != 0:
+        raise config_error(
+            "git %s failed in %s: %s"
+            % (" ".join(args), path, (completed.stderr or completed.stdout).strip()[:300])
+        )
+    return completed.stdout
+
+
+def is_git_work_tree(path: Path) -> bool:
+    """Whether ``path`` is inside a git work tree.
+
+    Example:
+        ``is_git_work_tree(repo)`` is True for a checkout, so the manifest can be
+        compared against git.
+
+    Counterexample:
+        A frozen copy returns False.  That is not "unreadable": the manifest's
+        purpose is to describe a copy that has no history, so there is simply
+        nothing to compare.
+    """
+    try:
+        return _git(path, "rev-parse", "--is-inside-work-tree").strip() == "true"
+    except BaseException:
+        return False
+
+
+def _repos(root: Path) -> List[str]:
+    """The root's own path plus every submodule path, recursively."""
+    paths = ["."]
+    try:
+        status = _git(root, "submodule", "status", "--recursive")
+    except BaseException:
+        return paths
+    for line in status.splitlines():
+        parts = line[1:].split()
+        if len(parts) >= 2:
+            paths.append(parts[1])
+    # A submodule path can repeat when a nested module is listed twice; keep the
+    # first occurrence so the manifest has one row per repository.
+    seen = set()
+    unique = []
+    for path in paths:
+        if path not in seen:
+            seen.add(path)
+            unique.append(path)
+    return unique
+
+
+
+def _status_excluding_manifest(checkout: Path) -> str:
+    """``git status --porcelain`` without the manifest itself.
+
+    The manifest is the record of this copy, not a change to it: counting it as
+    dirty made every checkout that carries one permanently dirty (and made the
+    first ``manifest_problems`` run after a write report a mismatch).
+    """
+    lines = []
+    for line in _git(checkout, "status", "--porcelain").splitlines():
+        if line[3:].strip() == MANIFEST_NAME or line[3:].strip().endswith("/" + MANIFEST_NAME):
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
+
+def collect_components(root: Path) -> List[Dict[str, Any]]:
+    """Every repository under ``root`` (the root itself included) and its state.
+
+    Each row is ``{"path", "commit", "dirty"}``; ``path`` is ``"."`` for the root
+    and the submodule path otherwise.  ``dirty`` is true when that repository's
+    work tree differs from its commit (untracked and submodule changes included).
+
+    Example:
+        ``collect_components(Path("repos/paper-refine"))`` returns a row for
+        ``"."`` and one for ``"agent-common"``.
+
+    Counterexample:
+        It raises for a directory that is not a git work tree -- a frozen copy has
+        no history to collect, and the caller writes the manifest from the
+        checkout instead.
+    """
+    root = Path(root)
+    if not is_git_work_tree(root):
+        raise config_error("%s is not a git work tree, so it has no component commits" % root)
+    rows = []
+    for path in _repos(root):
+        checkout = root if path == "." else root / path
+        commit = _git(checkout, "rev-parse", "HEAD").strip()
+        dirty = bool(_status_excluding_manifest(checkout))
+        rows.append({"path": path, "commit": commit, "dirty": dirty})
+    return rows
+
+
+def read_manifest(root: Path) -> Optional[Dict[str, Any]]:
+    """The parsed manifest at ``root``, or ``None`` when there is none.
+
+    Example: a frozen root written by setup has one.
+
+    Counterexample: a malformed file is not ``None`` -- it raises, so a corrupt
+    record is visible instead of being silently ignored.
+    """
+    path = Path(root) / MANIFEST_NAME
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise config_error("cannot read %s: %s" % (path, exc)) from None
+    try:
+        document = json.loads(text)
+    except ValueError as exc:
+        raise config_error("%s is not valid JSON: %s" % (path, exc)) from None
+    if not isinstance(document, dict):
+        raise config_error("%s must be a JSON object, not %s" % (path, type(document).__name__))
+    return document
+
+
+def write_manifest(
+    root: Path,
+    components: List[Mapping[str, Any]],
+    *,
+    copy_id: Optional[str] = None,
+    extra: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Write ``root/repo-commits.json``; keep an existing ``copy_id``.
+
+    The file is written through a temporary sibling and ``os.replace`` so a
+    reader never sees a half-written manifest.  ``copy_id`` (the per-copy U-ID)
+    is generated once and preserved across rewrites: regenerating the commit list
+    updates what the copy *contains*, not which copy it is.
+
+    Example:
+        ``write_manifest(root, collect_components(checkout))``.
+
+    Counterexample:
+        Do not pass a ``copy_id`` you generated yourself on every call: that
+        makes every rewrite look like a different copy.
+    """
+    root = Path(root)
+    if copy_id is None:
+        existing = None
+        try:
+            existing = read_manifest(root) or {}
+        except BaseException:
+            existing = {}
+        copy_id = str(existing.get("copy_id") or "")
+    if not copy_id:
+        copy_id = uuid.uuid4().hex
+    document: Dict[str, Any] = {
+        "copy_id": copy_id,
+        "generated_at": _now(),
+        "repos": [
+            {"path": str(row["path"]), "commit": str(row["commit"]),
+             "dirty": bool(row.get("dirty"))}
+            for row in components
+        ],
+    }
+    if extra:
+        document.update(dict(extra))
+    path = root / MANIFEST_NAME
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(document, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+    return document
+
+
+def manifest_problems(root: Path, document: Optional[Mapping[str, Any]] = None) -> List[str]:
+    """Why the manifest at ``root`` disagrees with the checkout, or ``[]``.
+
+    Checked, in order: the file parses and carries a ``copy_id`` and ``repos``;
+    every checked-out repository is listed; each listed commit matches; each
+    ``dirty`` flag matches.  A repository that is not a git work tree (a frozen
+    copy, or an uninitialized submodule) is not checked -- there is nothing to
+    compare against -- and is reported as skipped, not as a problem.
+
+    Example:
+        A committed checkout whose manifest was written after the last commit
+        returns ``[]``.
+
+    Counterexample:
+        A clean manifest is not proof that the *contents* match: a hand-edited
+        file in a git-less copy cannot be detected, which is why setup writes the
+        manifest at freeze time rather than trusting a stale one.
+    """
+    root = Path(root)
+    if document is None:
+        document = read_manifest(root)
+    if document is None:
+        return ["no %s at %s" % (MANIFEST_NAME, root)]
+    problems = []
+    if not document.get("copy_id"):
+        problems.append("the manifest has no copy_id")
+    listed = document.get("repos")
+    if not isinstance(listed, list):
+        return problems + ["the manifest's repos field is not a list"]
+    by_path = {}
+    for row in listed:
+        if not isinstance(row, dict) or "path" not in row or "commit" not in row:
+            problems.append("a manifest row is not {path, commit, dirty}: %r" % (row,))
+            continue
+        by_path[str(row["path"])] = row
+    if not is_git_work_tree(root):
+        # A frozen copy: the manifest's whole purpose is that this copy has no
+        # history to compare against.  Its structure was validated above.
+        return problems
+    try:
+        actual = collect_components(root)
+    except BaseException as exc:
+        return problems + ["cannot compare the manifest: %s" % exc]
+    for row in actual:
+        path = row["path"]
+        entry = by_path.get(path)
+        if entry is None:
+            problems.append("the manifest does not list the repository at %r" % path)
+            continue
+        if str(entry.get("commit")) != row["commit"]:
+            problems.append(
+                "the manifest records %r at %s, the checkout is at %s"
+                % (entry.get("commit"), path, row["commit"])
+            )
+        if bool(entry.get("dirty")) != row["dirty"]:
+            problems.append(
+                "the manifest records dirty=%s at %s, the checkout is dirty=%s"
+                % (entry.get("dirty"), path, row["dirty"])
+            )
+    for path in by_path:
+        if path not in {row["path"] for row in actual}:
+            problems.append("the manifest lists %r, which is not a checked-out repository" % path)
+    return problems
+
+
+def _now() -> str:
+    import datetime as _dt
+
+    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat()

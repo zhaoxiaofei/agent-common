@@ -9,8 +9,8 @@ import sys
 sys.path.insert(0, "/path/to/checkout/agent-common")
 
 from agent_common import (
-    agent_cli, catalog, chat, dsh_events, endpoint, errors, llm_retry,
-    model_runtime, pausetime, proxy, recovery, redaction, testperf,
+    agent_cli, catalog, chat, components, dsh_events, endpoint, errors,
+    llm_retry, model_runtime, pausetime, proxy, recovery, redaction, testperf,
 )
 ```
 
@@ -44,6 +44,32 @@ cannot make every run look modified.
 Counterexample: `describe()["commit"] == "unknown"` is a fact about the copy, not
 a licence to omit the field — record it and investigate why the copy lost its
 provenance.
+
+## `components` — the component manifest of a copy
+
+A frozen root carries copies of a driver repository and its submodules, and no
+copy has a `.git`, so `collect_components(checkout)` reads the commits from the
+checkout with git and `write_manifest(root, rows)` writes `repo-commits.json` at
+the copy's **top level** (never inside a digest-covered asset directory).  The
+document carries the per-copy `copy_id` (a U-ID generated once and preserved
+across rewrites) and one `{path, commit, dirty}` row per repository.
+
+```python
+from agent_common import components
+
+rows = components.collect_components(Path("repos/paper-refine"))
+document = components.write_manifest(Path("root"), rows)
+# {"copy_id": "f2c9…", "generated_at": "...", "repos": [{"path": ".", ...}, ...]}
+components.manifest_problems(Path("root"))   # [] when the manifest matches git
+```
+
+`describe()` does **not** read the manifest: a package can be copied anywhere, so
+an implicit ancestor walk would make its identity depend on the layout around it.
+The manifest is the root's record; `check_repo_commits.py` (in `make check`) is
+what keeps it honest in a checkout that still has git.
+
+Counterexample: a manifest inside `agent-common/` is wrong -- the bundle digest
+covers that directory, so the file would make the copy disagree with its source.
 
 ## `catalog` — the model catalog's validation and overlay
 

@@ -436,3 +436,50 @@ class TestGrowthCheckerTests(unittest.TestCase):
         self.assertTrue(
             check_test_growth.is_run_named(Path("test_fix_bugs_verified_20261125.py"))
         )
+
+
+class RepoManifestCheckerTests(unittest.TestCase):
+    """The checker skips a plain checkout and fails a stale manifest."""
+
+    def _run(self, root):
+        import check_repo_commits
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = check_repo_commits.main(["--root", str(root)])
+        return code, output.getvalue()
+
+    def test_a_plain_checkout_is_a_skip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code, output = self._run(directory)
+        self.assertEqual(code, 0)
+        self.assertIn("not a frozen copy", output)
+
+    def test_a_stale_manifest_fails(self):
+        from agent_common import components
+        import check_repo_commits  # noqa: F401  (imported for the checker's path)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "a.txt").write_text("a\n")
+            subprocess.run(
+                ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@e",
+                 "init", "-q"], check=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@e",
+                 "add", "a.txt"], check=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@e",
+                 "commit", "-q", "-m", "one"], check=True,
+            )
+            components.write_manifest(root, components.collect_components(root))
+            (root / "a.txt").write_text("b\n")
+            subprocess.run(
+                ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@e",
+                 "commit", "-q", "-am", "two"], check=True,
+            )
+            code, output = self._run(root)
+        self.assertEqual(code, 1)
+        self.assertIn("the checkout is at", output)
