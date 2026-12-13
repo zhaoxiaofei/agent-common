@@ -88,6 +88,11 @@ host-owned source.  Its submodule files remain versioned *here* in
 cd repos/agent-common
 $EDITOR agent_common/model_runtime.py
 make check                                   # compile + data checks + suite
+python3 -m unittest tests.test_recovery_signal -v   # one module; the suite
+                                            # lives in tests/, so use the
+                                            # dotted path (a direct
+                                            # `python3 tests/x.py` cannot
+                                            # see the repo root)
 git commit -am "..." && git tag -a v0.9.2 -m "..."
 
 # 2. Advance each pin (repeat per checkout, on the branch that checkout runs).
