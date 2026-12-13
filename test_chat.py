@@ -5,11 +5,20 @@ from __future__ import annotations
 import unittest
 
 from agent_common.chat import (
+    ANSWER_EMPTY,
+    ANSWER_OK,
+    ANSWER_REASONING_STARVED,
+    ANSWER_TRUNCATED,
+    ANSWER_UNFINISHED,
     CONTEXT_RESERVE_TOKENS,
+    classify_answer,
     completion_budget,
+    effort_ladder,
     estimated_prompt_tokens,
     finish_reason_error,
     message_text,
+    next_lower_effort,
+    reasoning_text,
 )
 
 
@@ -74,6 +83,116 @@ class ResponseTests(unittest.TestCase):
         self.assertIn(
             "did not finish normally", finish_reason_error(["length"], 99)
         )
+
+
+class EffortLadderTests(unittest.TestCase):
+    def test_the_ladder_starts_at_the_level_that_failed(self):
+        self.assertEqual(
+            effort_ladder("medium"), ("medium", "low", "minimal", "none")
+        )
+        self.assertEqual(effort_ladder("none"), ("none",))
+        self.assertEqual(effort_ladder("off"), ("none",))
+
+    def test_an_unknown_level_tries_the_whole_ladder(self):
+        self.assertEqual(effort_ladder("turbo"), effort_ladder("max"))
+        self.assertEqual(effort_ladder(None)[-1], "none")
+
+    def test_the_ladder_never_steps_up(self):
+        self.assertEqual(next_lower_effort("medium"), "low")
+        self.assertEqual(next_lower_effort("minimal"), "none")
+        self.assertIsNone(next_lower_effort("none"))
+
+
+class ReasoningTextTests(unittest.TestCase):
+    def test_both_reasoning_spellings_are_read(self):
+        self.assertEqual(
+            reasoning_text({"reasoning_content": "a", "reasoning": "b"}), "ab"
+        )
+
+    def test_a_reasoning_content_part_is_read(self):
+        self.assertEqual(
+            reasoning_text(
+                {"content": [{"type": "reasoning", "text": "r"}, {"type": "text", "text": "a"}]}
+            ),
+            "r",
+        )
+
+    def test_the_answer_channel_is_not_the_reasoning_channel(self):
+        message = {"content": "answer", "reasoning_content": "trace"}
+        self.assertEqual(message_text(message["content"]), "answer")
+        self.assertEqual(reasoning_text(message), "trace")
+
+
+class ClassifyAnswerTests(unittest.TestCase):
+    def test_a_normal_answer_is_ok(self):
+        problem = classify_answer(
+            {"finish_reason": "stop", "message": {"content": "done"}}, 1024
+        )
+        self.assertEqual(problem.kind, ANSWER_OK)
+        self.assertTrue(problem.ok)
+        self.assertEqual(problem.message, "")
+
+    def test_reasoning_starvation_is_its_own_kind(self):
+        problem = classify_answer(
+            {
+                "finish_reason": "length",
+                "message": {"content": "", "reasoning_content": "x" * 4000},
+            },
+            80_000,
+            effort="medium",
+        )
+        self.assertEqual(problem.kind, ANSWER_REASONING_STARVED)
+        self.assertFalse(problem.ok)
+        self.assertEqual(problem.retry_effort, "low")
+        # The message is self-contained: budget, reasoning size, advice.
+        self.assertIn("80000", problem.message)
+        self.assertIn("4000", problem.message)
+        self.assertIn("lower the reasoning effort", problem.message)
+
+    def test_starvation_at_the_bottom_of_the_ladder_has_no_retry(self):
+        problem = classify_answer(
+            {
+                "finish_reason": "length",
+                "message": {"content": "", "reasoning_content": "x"},
+            },
+            100,
+            effort="none",
+        )
+        self.assertEqual(problem.kind, ANSWER_REASONING_STARVED)
+        self.assertIsNone(problem.retry_effort)
+
+    def test_a_truncated_answer_is_not_starvation(self):
+        problem = classify_answer(
+            {"finish_reason": "length", "message": {"content": "half a sen"}},
+            512,
+            effort="high",
+        )
+        self.assertEqual(problem.kind, ANSWER_TRUNCATED)
+        self.assertIn("truncated", problem.message)
+
+    def test_a_truncation_without_reasoning_is_not_starvation(self):
+        problem = classify_answer(
+            {"finish_reason": "length", "message": {"content": ""}}, 512
+        )
+        self.assertEqual(problem.kind, ANSWER_TRUNCATED)
+
+    def test_an_empty_answer_is_reported_as_empty(self):
+        problem = classify_answer(
+            {"finish_reason": "stop", "message": {"content": "", "reasoning_content": "r"}},
+            512,
+            effort="high",
+        )
+        self.assertEqual(problem.kind, ANSWER_EMPTY)
+        self.assertEqual(problem.retry_effort, "medium")
+
+    def test_an_unknown_reason_is_unfinished(self):
+        problem = classify_answer(
+            {"finish_reason": "content_filter", "message": {"content": ""}}, 10
+        )
+        self.assertEqual(problem.kind, ANSWER_UNFINISHED)
+
+    def test_a_non_object_choice_is_a_controlled_failure(self):
+        self.assertEqual(classify_answer(None, 10).kind, ANSWER_UNFINISHED)
 
 
 if __name__ == "__main__":

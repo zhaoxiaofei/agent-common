@@ -69,6 +69,42 @@ class PublicApiDocumentationTests(unittest.TestCase):
         ]
         self.assertEqual(missing, [], "modules missing from API.md: %r" % missing)
 
+
+    def test_the_readme_default_level_table_matches_the_catalog(self):
+        """The documented defaults are the catalog's, not a hand-copied table.
+
+        The table duplicated the catalog and had drifted (it still claimed
+        ``medium`` for qwen after the catalog said ``none``); a table in prose
+        cannot be verified by reading it, so it is verified against the data.
+        """
+        import json
+
+        readme = (Path(__file__).with_name("README.md")).read_text(encoding="utf-8")
+        catalog = json.loads(
+            (Path(__file__).with_name("agent_common") / "model_catalog.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        levels = {
+            entry["id"]: entry["default_reasoning_level"]
+            for entry in catalog["models"]
+            if entry.get("default_reasoning_level")
+        }
+        documented = {}
+        for line in readme.splitlines():
+            if not line.startswith("| `"):
+                continue
+            cells = [cell.strip().strip("`") for cell in line.strip("|").split("|")]
+            if len(cells) >= 2 and cells[1] and not cells[1].startswith("the model"):
+                documented[cells[0]] = cells[1]
+        for model, level in levels.items():
+            self.assertIn(model, documented, "README table omits %s" % model)
+            self.assertEqual(
+                documented[model],
+                level,
+                "README says %s=%s, catalog says %s" % (model, documented[model], level),
+            )
+
     def test_api_md_typical_flow_records_the_selection_with_to_record(self):
         # ``effective_agent_model`` takes an argv sequence, not an
         # AgentSelection; the documented flow must not raise TypeError.

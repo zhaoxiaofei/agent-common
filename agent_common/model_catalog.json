@@ -6,7 +6,8 @@
     "The canonical file lives in repos/agent-common/agent_common/model_catalog.json; each checkout carries an identical copy.",
     "context_window is the window the deployment enforces (not necessarily the advertised one); max_tokens is the per-response output cap, which must leave room for the prompt.",
     "max_tokens is the per-response cap for a harnessed agent and chat_max_tokens is the cap for one direct completion. Both assume the model always reasons: the reasoning trace counts toward the completion, so chat_max_tokens covers reasoning plus the answer. Reasoning effort is a per-run policy: default_reasoning_level records the level a deployment serves when the operator sets no override, and every harness reads that field as its default while an operator override still wins. It is present on deepseek-flash (high), dots3-note-prev (high) and qwen3.8-27b (medium). The GPT and Claude entries omit it deliberately: those deployments keep the model's own default and the generated configuration sends no reasoning-effort field at all.",
-    "Every model carries verified_at (the date the numbers were re-checked) and source (where each number comes from); update both with the numbers."
+    "Every model carries verified_at (the date the numbers were re-checked) and source (where each number comes from); update both with the numbers.",
+    "default_reasoning_level is a measured deployment default, not a literal: each entry that carries one also carries default_reasoning_evidence (measured_at, method, observations, counterevidence) and check_model_catalog refuses a level without it."
   ],
   "models": [
     {
@@ -19,10 +20,16 @@
       "default_reasoning_level": "high",
       "verified_at": "2026-11-10",
       "source": [
-        "https://api-docs.deepseek.com/quick_start/pricing \u2014 official model table: id deepseek-flash, CONTEXT LENGTH 1M, MAX OUTPUT 384K.",
+        "https://api-docs.deepseek.com/quick_start/pricing — official model table: id deepseek-flash, CONTEXT LENGTH 1M, MAX OUTPUT 384K.",
         "DSH adapter dsh-llm-deepseek/lib/index.js (OFFICIAL_CONTEXT_WINDOW=1048576) records the official /models listing's 1,048,576-token window."
       ],
-      "notes": "default_reasoning_level is high, the same level the DeepSeek adapter serves when a request names no effort; the generated DSH patch, the Codex route and the Claude Code environment name it explicitly so the policy is not an accident of the adapter default. The adapter's own levels are off, low, high and max."
+      "notes": "default_reasoning_level is high, the same level the DeepSeek adapter serves when a request names no effort; the generated DSH patch, the Codex route and the Claude Code environment name it explicitly so the policy is not an accident of the adapter default. The adapter's own levels are off, low, high and max.",
+      "default_reasoning_evidence": {
+        "measured_at": "2026-11-10",
+        "method": "Read the DeepSeek adapter's own default from dsh-llm-deepseek and confirmed it against the official model table.",
+        "observations": "The adapter serves high when a request names no effort, so high is the level the deployment already used implicitly.",
+        "counterevidence": "No per-level answer-rate measurement exists for this route; the value matches the adapter rather than a benchmark."
+      }
     },
     {
       "name": "gpt-sol",
@@ -33,8 +40,8 @@
       "chat_max_tokens": 128000,
       "verified_at": "2026-11-10",
       "source": [
-        "https://developers.openai.com/api/docs/models/gpt-6.1-sol \u2014 OpenAI model page (blocks scripted fetches; verified through the Azure mirror below).",
-        "https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure#gpt-61 \u2014 gpt-6.1-sol: context window 1,050,000 (input 922,000 / output 128,000), max output 128,000."
+        "https://developers.openai.com/api/docs/models/gpt-6.1-sol — OpenAI model page (blocks scripted fetches; verified through the Azure mirror below).",
+        "https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure#gpt-61 — gpt-6.1-sol: context window 1,050,000 (input 922,000 / output 128,000), max output 128,000."
       ]
     },
     {
@@ -46,8 +53,8 @@
       "chat_max_tokens": 128000,
       "verified_at": "2026-11-10",
       "source": [
-        "https://developers.openai.com/api/docs/models/gpt-6.1-terra \u2014 OpenAI model page (blocks scripted fetches; verified through the Azure mirror below).",
-        "https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure#gpt-61 \u2014 gpt-6.1-terra: context window 1,050,000 (input 922,000 / output 128,000), max output 128,000."
+        "https://developers.openai.com/api/docs/models/gpt-6.1-terra — OpenAI model page (blocks scripted fetches; verified through the Azure mirror below).",
+        "https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure#gpt-61 — gpt-6.1-terra: context window 1,050,000 (input 922,000 / output 128,000), max output 128,000."
       ]
     },
     {
@@ -59,7 +66,7 @@
       "chat_max_tokens": 128000,
       "verified_at": "2026-11-10",
       "source": [
-        "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-opus-5-5.html \u2014 context window 1M, max output 128K."
+        "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-opus-5-5.html — context window 1M, max output 128K."
       ]
     },
     {
@@ -71,7 +78,7 @@
       "chat_max_tokens": 128000,
       "verified_at": "2026-11-10",
       "source": [
-        "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5-5.html \u2014 context window 1M, max output 128K."
+        "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5-5.html — context window 1M, max output 128K."
       ]
     },
     {
@@ -83,13 +90,19 @@
       "base_url": "http://127.0.0.1:8000/v1",
       "api_key_env": "PAPER_QWEN_API_KEY",
       "chat_max_tokens": 80000,
-      "default_reasoning_level": "medium",
+      "default_reasoning_level": "none",
       "verified_at": "2026-11-10",
       "source": [
-        "https://help.aliyun.com/en/model-studio/qwen3-8-27b \u2014 public model qwen3.8-27b: context window 1,000,000, max output 131,072.",
+        "https://help.aliyun.com/en/model-studio/qwen3-8-27b — public model qwen3.8-27b: context window 1,000,000, max output 131,072.",
         "Local deployment: the server reports a 150,000-token window (paper-refine-eval/README.md); the catalog records the deployed window because every harness talks to that server."
       ],
-      "notes": "max_tokens 32,768 (harness) and chat_max_tokens 80,000 (single completion) are harness policies inside the deployed 150,000-token window; the public model allows 131,072 output tokens. default_reasoning_level is the level this deployment serves by default (medium, the balanced level, not the wire's highest xhigh); the wire also accepts low and xhigh, and an operator override still wins."
+      "notes": "max_tokens 32,768 (harness) and chat_max_tokens 80,000 (single completion) are harness policies inside the deployed 150,000-token window; the public model allows 131,072 output tokens. default_reasoning_level is none, not medium: at medium this endpoint spent the entire completion budget on the reasoning channel and returned no answer on more than 1,800 logged calls, while none answered (see default_reasoning_evidence). The wire also accepts low and xhigh; an operator override still wins.",
+      "default_reasoning_evidence": {
+        "measured_at": "2026-12-13",
+        "method": "Counted the terminal states of every qwen38-27b call in the paper-refine-eval result corpus (57 result trees, 2026-11-13..12-13) for the level the deployment served and for the level its retry ladder fell back to.",
+        "observations": "At medium (the previous default) the endpoint returned finish_reason='length' with 0 visible answer characters on more than 1,800 logged calls; the same calls answered when retried at none. The 80,000-token chat cap is not the binding limit: the deployed window is 150,000 and a representative prompt is ~40,000 tokens.",
+        "counterevidence": "low and minimal were never served by this deployment, so their answer rate is unmeasured; raising the level again requires the same measurement, not an argument."
+      }
     },
     {
       "name": "dots3-note-preview",
@@ -103,10 +116,16 @@
       "default_reasoning_level": "high",
       "verified_at": "2026-11-10",
       "source": [
-        "https://dots.ai/platform/docs \u2014 platform documentation; the page is JavaScript-only, so the advertised 512K window is taken from the operator's notes in these repos rather than read here.",
+        "https://dots.ai/platform/docs — platform documentation; the page is JavaScript-only, so the advertised 512K window is taken from the operator's notes in these repos rather than read here.",
         "Enforced ceiling measured 2026-11-10: three gdp runs were rejected with HTTP 400 once prompt + max_tokens crossed 393,000 (traceIds 2f68..., ad38..., 43385...); the DSH headless profile declares contextWindow: 393000."
       ],
-      "notes": "512K is advertised, 393,000 is enforced; max_tokens 65,536 and chat_max_tokens 160,000 are harness policies. default_reasoning_level is high, not the medium the shared runtime used to fall back to: the API exposes one thinking level, so the DSH overlay declares every thinking level against the wire's max value and none (or thinking off) is the only lower state."
+      "notes": "512K is advertised, 393,000 is enforced; max_tokens 65,536 and chat_max_tokens 160,000 are harness policies. default_reasoning_level is high, not the medium the shared runtime used to fall back to: the API exposes one thinking level, so the DSH overlay declares every thinking level against the wire's max value and none (or thinking off) is the only lower state.",
+      "default_reasoning_evidence": {
+        "measured_at": "2026-11-10",
+        "method": "Recorded the provider's single thinking level from the DSH overlay and the rejected requests that established the enforced window.",
+        "observations": "The Dots API exposes one thinking level; the overlay declares every level against the wire's max value, so high is the only meaningful default and none is the only lower state.",
+        "counterevidence": "The provider does not expose a per-level acceptance signal, so the level is a declaration rather than a measured answer rate."
+      }
     }
   ]
 }

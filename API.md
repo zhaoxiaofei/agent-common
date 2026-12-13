@@ -8,7 +8,10 @@ project directory is `agent-common` (hyphenated).
 import sys
 sys.path.insert(0, "/path/to/checkout/agent-common")
 
-from agent_common import chat, dsh_events, model_runtime, llm_retry, agent_cli, recovery, pausetime, testperf
+from agent_common import (
+    agent_cli, chat, dsh_events, llm_retry, model_runtime, pausetime, recovery,
+    redaction, testperf,
+)
 ```
 
 Every public function and callable method has a docstring with at least one
@@ -16,6 +19,55 @@ Every public function and callable method has a docstring with at least one
 contract.  Public properties are part of their class docstring rather than
 separate callables.  Names beginning with `_` are private and may change
 without notice.
+
+## Package identity
+
+A run must be able to name the runtime that produced it.  `describe()` returns
+the JSON-safe identity every consumer is expected to write into its run record;
+`python3 -m agent_common --version` prints it from a frozen root.
+
+```python
+import agent_common
+
+record = agent_common.describe()
+# {"name": "agent-common", "version": "0.9.0", "commit": "...",
+#  "dirty": False, "source": "git"}
+```
+
+The commit is resolved from `AGENT_COMMON_COMMIT`, then a `COMMIT` file beside
+the package, then the enclosing git work tree; a copy that can resolve neither
+reports `"unknown"` (never `None`), and `source_dirty()` reports `False` when it
+cannot tell, so an unknown state cannot make every run look modified.
+
+Counterexample: `describe()["commit"] == "unknown"` is a fact about the copy, not
+a licence to omit the field — record it and investigate why the copy lost its
+provenance.
+
+## `redaction` — the one credential vocabulary
+
+`model_runtime`, `recovery` and `llm_retry` all classify a key as a credential
+through this module; the vocabulary is data in `credential_names.json` beside
+the package.  Before the module existed each file carried its own frozenset and
+they drifted (`tokens` was a credential in two of the three, and the retry proxy
+missed a dotted `db.password`), so the same secret could be masked on one path
+and written to a journal on another.
+
+```python
+from agent_common import redaction
+
+redaction.credential_key("api_key")            # True
+redaction.credential_key("X-Amz-Signature")    # True
+redaction.credential_key("prompt_tokens")      # False (a usage counter)
+redaction.query_carries_credential("a=1;token=S")   # True
+```
+
+`load_vocabulary()` returns `(names, suffixes, problem)` and never raises: a
+damaged vocabulary falls back to a small embedded set and records why in
+`VOCABULARY_PROBLEM`, which the shared check treats as a failure.  A missing file
+must never mean "nothing is a credential".
+
+Counterexample: pass `names=`/`suffixes=` only to honour a consumer's live
+extension of the vocabulary; do not fork the JSON file, or the drift returns.
 
 ## `model_runtime` — model/harness/provider resolution
 
@@ -60,7 +112,12 @@ live request for a custom endpoint — it is redacted.  Keep the live selection.
 
 `default_reasoning_level(model)` returns the level the shared catalog records
 as the deployment's default: `high` for `deepseek-flash`, `high` for
-`dots3-note-preview` and `medium` for `qwen38-27b`.  It returns `None` for
+`dots3-note-preview` and `none` for `qwen38-27b`.  Each served default carries a
+`default_reasoning_evidence` record in the catalog (measured_at, method,
+observations, counterevidence) and `check_model_catalog.py` refuses a level
+without one: a default is a measurement, not a literal.  The qwen default is
+`none` because at `medium` that endpoint spent the whole completion budget on
+reasoning and returned no answer on more than 1,800 logged calls.  It returns `None` for
 GPT and Claude (their harness configuration sends no effort, so the model's own
 default applies) and for the `default` sentinel or a custom endpoint.
 
@@ -118,9 +175,26 @@ text = chat.message_text(choice["message"]["content"])
 problem = chat.finish_reason_error(choice.get("finish_reason"), budget)
 ```
 
+`classify_answer(choice, max_tokens, effort=...)` returns the typed verdict a
+retry decision should be made on: `ANSWER_OK`, `ANSWER_REASONING_STARVED` (the
+provider spent the budget on its reasoning channel and returned nothing),
+`ANSWER_TRUNCATED`, `ANSWER_EMPTY` or `ANSWER_UNFINISHED`, each with a
+self-contained message and the effort to retry at (`retry_effort`, or `None`
+when the ladder is exhausted).
+
+```python
+problem = chat.classify_answer(choice, budget, effort="medium")
+if problem.kind == chat.ANSWER_REASONING_STARVED:
+    effort = problem.retry_effort          # "low", then "minimal", then "none"
+```
+
+`effort_ladder(level)` and `next_lower_effort(level)` are the ladder: retries
+step **down**, never up, because a higher effort cannot fix a starved answer.
+
 Counterexample: a non-empty `reasoning_content` channel is not the requested
-answer; `message_text` returns only the visible content, and the caller must
-report the empty-answer error.
+answer; `message_text` returns only the visible content, and a completion with
+no visible text is never `ANSWER_OK`.  Do not retry a starved answer at the same
+effort: the next attempt spends the same budget on the same channel.
 
 ## `dsh_events` — parse `dsh --json` streams
 
@@ -204,7 +278,10 @@ Key entry points:
 | `RecoveryRecord` | Audit shape: run/event ids, timestamp, attempt, outcome, omissions, affected outputs, validation, uncertainty and review need. |
 | `RecoveryJournal` | Incremental JSONL journal, `in_progress`/finalized `run.json`, documented fallback, pending records. |
 | `RecoveryController` | Emit, strict threshold evaluation, bounded retries, fallback, work-boundary guard. |
-| `MarkdownReport` | Sectioned report that preserves earlier runs. |
+| `normalize_status` | Canonical run status plus the free-text detail (an `interrupted (operator)` run reads as `interrupted`). |
+| `review_required` | Whether a human must look at a record, derived from the outcome by exclusion. |
+| `audit_gaps` | The audit fields a record leaves empty (degraded result without omissions, affected outputs or validation). |
+| `MarkdownReport` | Sectioned report that preserves earlier runs; renders a review checklist. |
 | `render_commit_section` / `render_run_markdown` | Repository-specific audit destinations. |
 
 Counterexample: do not treat a `recovered` outcome as proof that every check

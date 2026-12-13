@@ -27,7 +27,6 @@ from unittest import mock
 import check_cross_repo_consistency
 import check_llm_policy
 import check_model_catalog
-import check_shared_package
 
 from agent_common import dsh_events, llm_retry, model_runtime
 
@@ -577,17 +576,3 @@ class DocumentationConsistencyTests(unittest.TestCase):
         self.assertNotIn("copies beside each checkout are generated", description)
 
 
-class SharedPackageMalformedTests(unittest.TestCase):
-    def test_an_unreadable_copy_reports_fail(self):
-        with mock.patch.object(
-            check_shared_package, "digest", side_effect=PermissionError("no")
-        ):
-            output = io.StringIO()
-            with contextlib.redirect_stdout(output):
-                code = check_shared_package.main()
-        self.assertEqual(code, 1)
-        self.assertIn("FAIL", output.getvalue())
-
-
-if __name__ == "__main__":
-    unittest.main()

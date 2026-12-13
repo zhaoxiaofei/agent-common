@@ -9,6 +9,7 @@ prevents the two checkouts from drifting on a context-window edge case.
 from __future__ import annotations
 
 import math
+from typing import Optional
 
 #: Code, JSON and tool output run closer to 3.4 characters per token than to
 #: four; dividing by four underestimates a long agent prompt.
@@ -137,3 +138,192 @@ def finish_reason_error(finish_reason: object, max_tokens: int) -> str:
             "(finish_reason=%r): the answer is incomplete" % (finish_reason,)
         )
     return ""
+
+
+#: The reasoning-effort vocabulary, highest first.  ``none`` means the provider
+#: reasons not at all; ``off`` is the operator's spelling of it.
+EFFORT_LADDER = ("max", "xhigh", "high", "medium", "low", "minimal", "none")
+
+#: ``classify_answer`` outcomes.  ``ok`` is the only deliverable one.
+ANSWER_OK = "ok"
+#: The provider returned ``finish_reason='length'`` with no visible answer while
+#: its reasoning channel was non-empty: the reasoning trace consumed the budget.
+ANSWER_REASONING_STARVED = "reasoning_starved"
+#: The provider truncated a real answer at the completion budget.
+ANSWER_TRUNCATED = "truncated"
+#: A normally finished completion with no visible answer text.
+ANSWER_EMPTY = "empty"
+#: Any other terminal state (unknown reason, error channel, refusal).
+ANSWER_UNFINISHED = "unfinished"
+
+
+def reasoning_text(message: object) -> str:
+    """The reasoning channel of an OpenAI-style message, as text.
+
+    Providers expose the trace inconsistently: DeepSeek puts a string in
+    ``reasoning_content``, some gateways use ``reasoning``, and a content-part
+    list may carry ``{"type": "reasoning"}`` parts.  All three shapes are read
+    here so the caller does not have to guess which one the route uses.
+
+    Example:
+        ``reasoning_text({"reasoning_content": "step 1"})`` returns ``"step 1"``.
+
+    Counterexample:
+        This is not the answer.  ``message_text`` returns the visible content only;
+        a non-empty reasoning channel must never be returned to a caller as the
+        requested text.
+    """
+    if not isinstance(message, dict):
+        return ""
+    parts = []
+    for key in ("reasoning_content", "reasoning"):
+        value = message.get(key)
+        if isinstance(value, str) and value:
+            parts.append(value)
+    content = message.get("content")
+    if isinstance(content, (list, tuple)):
+        parts.extend(
+            part["text"]
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type") == "reasoning"
+            and isinstance(part.get("text"), str)
+        )
+    return "".join(parts)
+
+
+def effort_ladder(level: object) -> tuple:
+    """The efforts to try, from ``level`` downward, ending at ``none``.
+
+    A route that spends the whole completion budget on reasoning usually answers
+    with a lower effort, so the useful retry sequence is the ladder below the
+    level that failed.  An unknown or absent level yields the full ladder: there
+    is nothing to step down from.
+
+    Example:
+        ``effort_ladder("medium") == ("medium", "low", "minimal", "none")``.
+
+    Counterexample:
+        The ladder never steps *up*.  Retrying a starved answer at a higher effort
+        spends even more of the budget on the trace and cannot succeed; an
+        operator who wants ``xhigh`` passes it explicitly.
+    """
+    text = str(level or "").strip().lower()
+    if text in {"off", "none"}:
+        return ("none",)
+    if text not in EFFORT_LADDER:
+        return EFFORT_LADDER
+    return EFFORT_LADDER[EFFORT_LADDER.index(text):]
+
+
+def next_lower_effort(level: object) -> Optional[str]:
+    """The next effort below ``level``, or ``None`` at the bottom.
+
+    ``None`` is the caller's signal that the ladder is exhausted: there is no
+    cheaper retry, and the answer must be reported as a failure rather than
+    retried again.
+
+    Example:
+        ``next_lower_effort("medium") == "low"`` and
+        ``next_lower_effort("minimal") == "none"``.
+
+    Counterexample:
+        ``next_lower_effort("none") is None`` is not an error; it means the
+        provider was already asked to answer without reasoning.
+    """
+    ladder = effort_ladder(level)
+    return ladder[1] if len(ladder) > 1 else None
+
+
+class AnswerProblem:
+    """A typed verdict on one chat completion choice.
+
+    ``kind`` is one of the ``ANSWER_*`` constants, ``message`` is a self-contained
+    one-line explanation (it names the budget, the reasoning size and the retry
+    advice, so a journal reader does not need the JSON stream), and
+    ``retry_effort`` is the effort to retry at, or ``None`` when retrying cannot
+    help.  ``ok`` is true only for ``ANSWER_OK``.
+
+    Example:
+        A choice with ``finish_reason="stop"`` and ``"text"`` content classifies as
+        ``AnswerProblem(kind="ok", ...)``.
+
+    Counterexample:
+        Do not treat ``retry_effort=None`` as "retry at the same level"; it means no
+        lower level exists, and the caller must surface the failure.
+    """
+
+    __slots__ = ("kind", "message", "retry_effort")
+
+    def __init__(self, kind: str, message: str, retry_effort: Optional[str] = None):
+        self.kind = kind
+        self.message = message
+        self.retry_effort = retry_effort
+
+    @property
+    def ok(self) -> bool:
+        """Whether the completion is a deliverable answer."""
+        return self.kind == ANSWER_OK
+
+    def __repr__(self) -> str:
+        return "AnswerProblem(kind=%r, retry_effort=%r)" % (
+            self.kind,
+            self.retry_effort,
+        )
+
+
+def classify_answer(
+    choice: object, max_tokens: int, *, effort: Optional[str] = None
+) -> AnswerProblem:
+    """Classify one completion choice, naming reasoning starvation explicitly.
+
+    ``finish_reason='length'`` with no visible content and a non-empty reasoning
+    channel is the failure the eval corpus records thousands of times: the model
+    reasoned until the completion budget ran out and never answered.  It is not
+    the same as a truncated answer and it is not fixed by a larger prompt, so it
+    gets its own kind and its own advice.
+
+    Example:
+        ``classify_answer({"finish_reason": "stop", "message": {"content": "ok"}},
+        1024).ok`` is ``True``.
+
+    Counterexample:
+        ``classify_answer({"finish_reason": "length", "message": {"content": "",
+        "reasoning_content": "..."}}, 80000, effort="medium").kind`` is
+        ``"reasoning_starved"`` — never ``"ok"`` and never reported as a plain
+        truncation.
+    """
+    if not isinstance(choice, dict):
+        return AnswerProblem(
+            ANSWER_UNFINISHED,
+            "the chat completion choice is not an object: no answer is available",
+        )
+    message = choice.get("message") or {}
+    finish_reason = choice.get("finish_reason")
+    content = message_text(message.get("content"))
+    reasoning = reasoning_text(message)
+    has_answer = bool(content.strip())
+    if finish_reason in ACCEPTED_FINISH_REASONS:
+        if has_answer:
+            return AnswerProblem(ANSWER_OK, "")
+        return AnswerProblem(
+            ANSWER_EMPTY,
+            "the chat completion finished with no answer characters "
+            "(%d reasoning character(s)); a reasoning channel is not the answer"
+            % (len(reasoning),),
+            next_lower_effort(effort) if effort else None,
+        )
+    if finish_reason == "length" and not has_answer and reasoning.strip():
+        return AnswerProblem(
+            ANSWER_REASONING_STARVED,
+            "the completion budget (%d tokens) was consumed by reasoning: "
+            "%d reasoning character(s) and 0 answer characters; lower the "
+            "reasoning effort or raise the answer budget"
+            % (max_tokens, len(reasoning)),
+            next_lower_effort(effort) if effort else None,
+        )
+    return AnswerProblem(
+        ANSWER_TRUNCATED if finish_reason == "length" else ANSWER_UNFINISHED,
+        finish_reason_error(finish_reason, max_tokens),
+        next_lower_effort(effort) if effort else None,
+    )

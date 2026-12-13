@@ -51,7 +51,9 @@ class DefaultReasoningLevelTests(unittest.TestCase):
     def test_the_catalog_records_the_documented_defaults(self):
         self.assertEqual(model_runtime.DEEPSEEK_DEFAULT_EFFORT, "high")
         self.assertEqual(model_runtime.DOTS_DEFAULT_EFFORT, "high")
-        self.assertEqual(model_runtime.QWEN_DEFAULT_EFFORT, "medium")
+        # none, not medium: at medium this endpoint spent the whole completion
+        # budget on reasoning and returned no answer (see the catalog evidence).
+        self.assertEqual(model_runtime.QWEN_DEFAULT_EFFORT, "none")
         self.assertEqual(
             model_runtime.default_reasoning_level("deepseek-flash"), "high"
         )
@@ -59,7 +61,7 @@ class DefaultReasoningLevelTests(unittest.TestCase):
             model_runtime.default_reasoning_level("dots3-note-preview"), "high"
         )
         self.assertEqual(
-            model_runtime.default_reasoning_level("qwen38-27b"), "medium"
+            model_runtime.default_reasoning_level("qwen38-27b"), "none"
         )
 
     def test_the_catalog_facts_are_read_through_one_helper(self):
@@ -104,7 +106,9 @@ class DefaultReasoningLevelTests(unittest.TestCase):
         self.assertIn("              high: max", dots)
         self.assertIn('    reasoningEffort: "high"', dots)
         qwen = model_runtime.dsh_patch_text(self.selection("qwen38-27b"))
-        self.assertIn('    reasoningEffort: "medium"', qwen)
+        # "none" normalises to "off", which the generated qwen block declares.
+        self.assertIn('    reasoningEffort: "off"', qwen)
+        self.assertIn('"off":', qwen)
 
     def test_the_gpt_and_claude_patches_leave_the_effort_unset(self):
         for model in ("gpt-sol", "claude-sonnet"):
@@ -119,7 +123,8 @@ class DefaultReasoningLevelTests(unittest.TestCase):
         )
         self.assertIn('model_reasoning_effort="high"', dots)
         qwen = model_runtime.codex_provider_args(self.selection("qwen38-27b"))
-        self.assertIn('model_reasoning_effort="medium"', qwen)
+        # Codex has no "off" spelling, so the served "none" becomes its lowest.
+        self.assertIn('model_reasoning_effort="minimal"', qwen)
         self.assertEqual(
             model_runtime.codex_provider_args(self.selection("gpt-sol")),
             [
@@ -1387,3 +1392,108 @@ class ProxyOwnershipTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EndpointFragmentCredentialTests(unittest.TestCase):
+    """A credential in a URL fragment is split out like a query credential.
+
+    HTTP clients never send a fragment, so a fragment secret cannot authenticate
+    a request; but the URL is written to the generated patch, the child argv and
+    the run record, so leaving it there persists the secret.  ``F079`` in the
+    paper-refine checkout found this after the patch had already been shipped to
+    frozen roots.
+    """
+
+    def test_a_fragment_credential_is_split_out(self):
+        safe, secret = model_runtime.split_endpoint_credentials(
+            "https://gw/v1#api_key=SECRET"
+        )
+        self.assertEqual(safe, "https://gw/v1")
+        self.assertEqual(secret, "SECRET")
+
+    def test_a_fragment_credential_is_reported(self):
+        self.assertEqual(
+            model_runtime.endpoint_credentials("https://gw/v1#api_key=SECRET"),
+            "fragment parameter 'api_key'",
+        )
+
+    def test_a_non_secret_fragment_survives(self):
+        self.assertEqual(
+            model_runtime.split_endpoint_credentials("https://gw/v1#section"),
+            ("https://gw/v1#section", ""),
+        )
+        self.assertEqual(
+            model_runtime.endpoint_credentials("https://gw/v1#section"), ""
+        )
+
+    def test_a_fragment_keeps_its_non_secret_pairs(self):
+        safe, secret = model_runtime.split_endpoint_credentials(
+            "https://gw/v1#model=x&token=S"
+        )
+        self.assertEqual(safe, "https://gw/v1#model=x")
+        self.assertEqual(secret, "S")
+
+    def test_a_fragment_credential_is_rejected_before_a_run(self):
+        # Rejection is stronger than redaction: the operator is told to pass the
+        # key separately instead of silently losing it.
+        with self.assertRaises(model_runtime.ConfigError) as caught:
+            model_runtime.resolve_agent_selection(
+                harness="dsh", model="https://gw.example/v1#api_key=SECRET"
+            )
+        self.assertIn("fragment parameter", str(caught.exception))
+        self.assertIn("--agent-model-api-key", str(caught.exception))
+
+
+class SelectionRecordSchemaTests(unittest.TestCase):
+    """``to_record`` is the one shape every consumer records.
+
+    paper-refine and paper-refine-eval hand-assembled their own fields (one
+    result recorded ``agent: qwen`` beside ``agent_harness: gpt-codex`` and
+    ``agent_model: dots3-note-preview`` with empty ``model_name``/``endpoint``),
+    so a reader could not tell which route ran.  Freezing the key set here makes
+    a divergence a test failure instead of a data-quality surprise.
+    """
+
+    RECORD_KEYS = frozenset(
+        {
+            "harness",
+            "model",
+            "id",
+            "legacy",
+            "endpoint",
+            "model_name",
+            "api_key_set",
+            "prep_keys",
+        }
+    )
+
+    def record(self, **kwargs):
+        selection = model_runtime.resolve_agent_selection(**kwargs)
+        return selection.to_record()
+
+    def test_the_record_has_exactly_the_frozen_keys(self):
+        for kwargs in (
+            {"harness": "dsh", "model": "deepseek-flash"},
+            {"harness": "gpt-codex", "model": "gpt-sol"},
+            {"harness": "dsh", "model": "dots3-note-preview"},
+            {"harness": "dsh", "model": "https://gw.example/v1", "api_key": "k"},
+        ):
+            record = self.record(**kwargs)
+            self.assertEqual(set(record), self.RECORD_KEYS, kwargs)
+            self.assertTrue(record["harness"])
+            self.assertTrue(record["model"])
+
+    def test_the_record_is_json_safe_and_secret_free(self):
+        record = self.record(
+            harness="dsh", model="https://gw.example/v1", api_key="SECRET"
+        )
+        self.assertNotIn("SECRET", json.dumps(record))
+        self.assertTrue(record["api_key_set"])
+        self.assertIsNotNone(record["endpoint"])
+
+    def test_an_endpoint_record_keeps_the_model_id_separate(self):
+        record = self.record(
+            harness="dsh", model="https://gw.example/v1", model_name="custom-7b"
+        )
+        self.assertEqual(record["model_name"], "custom-7b")
+        self.assertEqual(record["endpoint"], "https://gw.example/v1")

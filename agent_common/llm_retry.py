@@ -32,6 +32,22 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
+if __package__:  # imported as agent_common.<module>: the normal path
+    from . import redaction as _redaction
+else:  # imported as a bare file, outside the package
+    try:
+        import redaction as _redaction
+    except ImportError:  # the package directory is not on sys.path either
+        import importlib.util as _ilu
+        import pathlib as _pl
+
+        _spec = _ilu.spec_from_file_location(
+            "_agent_common_redaction", _pl.Path(__file__).with_name("redaction.py")
+        )
+        _redaction = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_redaction)
+
+
 #: Connection-scoped headers that must never be copied from the client to the
 #: upstream (or in a response).  ``Proxy-Authorization`` belongs to the loopback
 #: hop only; forwarding it would hand the proxy credential to the upstream.
@@ -832,80 +848,20 @@ class _RetryProxyServer(http.server.ThreadingHTTPServer):
 
 
 #: Credential-looking query names, normalised like
-#: ``model_runtime._credential_key``.  This module deliberately stays
-#: standalone (no sibling import), so the predicate is mirrored here rather
-#: than importing model_runtime; the retry proxy must not accept a query
-#: credential the prep proxy rejects.
-_CREDENTIAL_QUERY_NAMES = frozenset(
-    {
-        "key",
-        "apikey",
-        "apikeys",
-        "xapikey",
-        "token",
-        "tokens",
-        "accesstoken",
-        "accesstokens",
-        "authtoken",
-        "authtokens",
-        "apitoken",
-        "apitokens",
-        "secret",
-        "secrets",
-        "secretkey",
-        "secretkeys",
-        "privatekey",
-        "privatekeys",
-        "clientsecret",
-        "clientsecrets",
-        "password",
-        "passwords",
-        "passwd",
-        "passwds",
-        "credential",
-        "credentials",
-        "authorization",
-        "authorizations",
-        "auth",
-        "bearer",
-        "accesskey",
-        "accesskeys",
-        "accesskeyid",
-        "subscriptionkey",
-        "signature",
-        "signatures",
-        "sig",
-        "sigs",
-        "cookie",
-        "cookies",
-        "refreshtoken",
-        "refreshtokens",
-    }
-)
-_CREDENTIAL_QUERY_SUFFIXES = (
-    "_key",
-    "_token",
-    "_secret",
-    "_password",
-    "_passwd",
-    "_credential",
-    "_credentials",
-    "_authorization",
-    "_auth",
-    "_apikey",
-    "_signature",
-    "_sig",
-    "_cookie",
-)
+#: The credential vocabulary is shared data (``credential_names.json``) and the
+#: predicate lives in :mod:`agent_common.redaction`.  The retry proxy must not
+#: accept a query credential that the prep proxy rejects, and two hand-mirrored
+#: copies drifted on the dotted ``db.password`` spelling.  The module-level
+#: names stay assignable so a consumer can extend the set its predicate reads.
+_CREDENTIAL_QUERY_NAMES = _redaction.CREDENTIAL_KEY_NAMES
+_CREDENTIAL_QUERY_SUFFIXES = _redaction.CREDENTIAL_KEY_SUFFIXES
 
 
 def _credential_query_key(name: Any) -> bool:
-    text = str(name or "").strip().lower()
-    compact = "".join(character for character in text if character.isalnum())
-    if compact in _CREDENTIAL_QUERY_NAMES:
-        return True
-    normalized = text.replace("-", "_").replace(" ", "_")
-    return normalized.endswith(_CREDENTIAL_QUERY_SUFFIXES)
+    """Whether a query parameter name carries a credential."""
+    return _redaction.credential_key(
+        name, names=_CREDENTIAL_QUERY_NAMES, suffixes=_CREDENTIAL_QUERY_SUFFIXES
+    )
 
 
 def _reject_dot_segments(path: str) -> None:

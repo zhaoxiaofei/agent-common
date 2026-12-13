@@ -5,10 +5,20 @@ Canonical file: ``repos/agent-common/agent_common/model_catalog.json``.  Each
 checkout mounts this repository as ``agent-common/``; run this after editing the catalog
 and committing it here.  It fails on a byte difference (a checkout's submodule
 drifted), an invalid capacity pair, a missing or unexpected model id, or a
-`default_reasoning_level` that is not the documented policy (DeepSeek and Dots
-high, Qwen medium; GPT and Claude carry no level so their own default applies).
+`default_reasoning_level` that is not a served level backed by a
+`default_reasoning_evidence` record (GPT and Claude carry no level so their own
+default applies).  It also imports the shared runtime, so a catalog the loader
+rejects is reported here rather than at the first consumer import.
 
-    python3 repos/agent-common/check_model_catalog.py
+    python3 repos/agent-common/check_model_catalog.py            # canonical only
+    python3 repos/agent-common/check_model_catalog.py --copies   # + every checkout
+
+The canonical check is what the repository gate runs: it validates the file and
+imports the shared loader that consumes it.  ``--copies`` additionally compares
+the three submodule copies byte for byte, which is a release-time operation --
+while a canonical edit is being rolled out the checkouts legitimately pin the
+previous commit, and a gate that fails during every bump teaches people to
+ignore it.
 """
 from __future__ import annotations
 
@@ -43,15 +53,17 @@ EXPECTED_MODEL_IDS = frozenset(
     }
 )
 
-#: The reasoning level each deployment serves when the operator sets no
-#: override.  This is the policy the runtime and every harness read from the
-#: catalog; a catalog edit that changes one of these is a policy change, not a
-#: capacity refresh, so the check pins it here.
-REASONING_DEFAULTS = {
-    "deepseek-flash": "high",
-    "dots3-note-prev": "high",
-    "qwen3.8-27b": "medium",
-}
+#: Levels a deployment may serve as its default.  A literal is not enough: a
+#: default is a measured deployment fact, so every entry that carries one also
+#: carries ``default_reasoning_evidence`` and this check refuses a level without
+#: it.  Pinning the value here (the previous policy table) turned a measurement
+#: into a constant and hid the case where the constant was wrong.
+ALLOWED_DEFAULT_LEVELS = frozenset(
+    {"none", "off", "minimal", "low", "medium", "high", "xhigh", "max"}
+)
+
+#: The evidence fields every served default must record.
+LEVEL_EVIDENCE_FIELDS = ("measured_at", "method", "observations", "counterevidence")
 #: GPT and Claude keep the model's own default: the generated configuration
 #: names no reasoning effort for them, so their entries must carry no level.
 MODEL_DEFAULT_IDS = (
@@ -116,6 +128,53 @@ def _iso_date(value: object) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _level_evidence_problems(model_id: str, entry: dict) -> list:
+    """Why a served default is not backed by a recorded measurement."""
+    problems = []
+    evidence = entry.get("default_reasoning_evidence")
+    if not isinstance(evidence, dict):
+        return [
+            "%s: default_reasoning_level %r has no default_reasoning_evidence "
+            "object; a served default is a measurement, not a literal"
+            % (model_id, entry.get("default_reasoning_level"))
+        ]
+    for field in LEVEL_EVIDENCE_FIELDS:
+        value = evidence.get(field)
+        if not isinstance(value, str) or not value.strip():
+            problems.append(
+                "%s: default_reasoning_evidence is missing a non-empty %r"
+                % (model_id, field)
+            )
+    measured_at = evidence.get("measured_at")
+    if isinstance(measured_at, str) and measured_at.strip() and not _iso_date(
+        measured_at
+    ):
+        problems.append(
+            "%s: default_reasoning_evidence measured_at %r is not a date"
+            % (model_id, measured_at)
+        )
+    return problems
+
+
+def _runtime_catalog_problems() -> list:
+    """Problems the shared runtime's own loader reports for this catalog.
+
+    The check used to compare JSON text only, so a field the runtime rejects (or
+    silently ignores) was invisible to it.  Importing the loader in-process makes
+    the check exercise the code that ships.
+    """
+    if str(COMMON) not in sys.path:
+        sys.path.insert(0, str(COMMON))
+    try:
+        from agent_common import model_runtime
+    except Exception as exc:  # the loader raises ConfigError on a bad document
+        return ["the shared runtime cannot load this catalog: %s" % (exc,)]
+    global_models = getattr(model_runtime, "AGENT_MODELS", None)
+    if not isinstance(global_models, dict) or not global_models:
+        return ["the shared runtime loaded an empty AGENT_MODELS table"]
+    return []
 
 
 def main() -> int:
@@ -239,32 +298,22 @@ def main() -> int:
         # Check the type before set membership: a list/dict level is
         # unhashable and used to abort the checker with a TypeError.
         if level is not None and (
-            not isinstance(level, str)
-            or level not in {
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max",
-            }
+            not isinstance(level, str) or level not in ALLOWED_DEFAULT_LEVELS
         ):
             problems.append(
                 "%s: bad default_reasoning_level %r" % (model_id, level)
             )
-        expected_level = REASONING_DEFAULTS.get(model_id)
-        if expected_level is not None and level != expected_level:
-            problems.append(
-                "%s: default_reasoning_level is %r, the policy requires %r"
-                % (model_id, level, expected_level)
-            )
+        elif level is not None:
+            problems.extend(_level_evidence_problems(model_id, entry))
         if model_id in MODEL_DEFAULT_IDS and level is not None:
             problems.append(
                 "%s: GPT and Claude keep the model's own default, so the entry "
                 "must not carry default_reasoning_level %r"
                 % (model_id, level)
             )
-    for path in COPIES:
+    problems.extend(_runtime_catalog_problems())
+    compare_copies = "--copies" in sys.argv[1:]
+    for path in COPIES if compare_copies else ():
         if not path.is_file():
             problems.append("missing copy: %s" % path)
             continue
@@ -308,18 +357,32 @@ def main() -> int:
         for problem in problems:
             print("FAIL %s" % problem)
         return 1
-    print(
-        "OK %d models; default reasoning levels %s; canonical and %d submodule "
-        "checkouts share sha256 %s"
-        % (
-            len(seen),
-            ", ".join(
-                "%s=%s" % pair for pair in sorted(REASONING_DEFAULTS.items())
-            ),
-            len(COPIES),
-            expected[:16],
+    levels = {
+        entry.get("id"): entry.get("default_reasoning_level")
+        for entry in models
+        if isinstance(entry, dict) and entry.get("default_reasoning_level")
+    }
+    if compare_copies:
+        print(
+            "OK %d models; defaults %s; canonical and %d submodule checkout(s) "
+            "share sha256 %s"
+            % (
+                len(seen),
+                ", ".join("%s=%s" % pair for pair in sorted(levels.items())),
+                len(COPIES),
+                expected[:16],
+            )
         )
-    )
+    else:
+        print(
+            "OK %d models; defaults %s; catalog sha256 %s (copies not compared: "
+            "pass --copies at release time)"
+            % (
+                len(seen),
+                ", ".join("%s=%s" % pair for pair in sorted(levels.items())),
+                expected[:16],
+            )
+        )
     return 0
 
 

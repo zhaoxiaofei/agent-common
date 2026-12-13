@@ -8,20 +8,25 @@ It owns the files the checkouts used to copy into themselves:
 
 ```
 agent_common/                 the import package (underscores)
-  __init__.py
+  __init__.py                 identity: __version__, source_commit(), describe()
+  VERSION                     the one released version string
+  redaction.py                the one credential vocabulary and key predicate
+  credential_names.json       that vocabulary, as data
   model_runtime.py            shared model/harness/provider runtime
   model_catalog.json          canonical model-capacity catalog
   llm_policy.json             canonical per-LLM-call retry / dual-key policy
   llm_retry.py                retry schedule, DSH overlay and loopback proxy
-  dsh_events.py               dsh --json turn-end/error parsing (GDP + paper-refine)
-  chat.py                     chat token budgeting/response validation
+  dsh_events.py               dsh --json turn-end/error parsing and failure classes
+  chat.py                     chat token budgeting and typed answer outcomes
                               (paper-refine + paper-refine-eval)
   agent_cli.py                dsh argv construction (GDP + paper-refine)
   recovery.py                 severity tiers, recovery records/journal and fail-tier policy
   pausetime.py                pause-aware command waits (SIGSTOP/SIGCONT excluded)
   testperf.py                 shared tmpfs scratch and longest-first duration cache
-check_*.py                    cross-repo consistency checks
-test_llm_retry.py             retry-policy tests
+Makefile                      make check / make sync-check
+check_*.py                    canonical data checks and the release cross-check
+test_*.py                     the suite (topic modules first; regression modules keep
+                              the run id in their docstring, not in the file name)
 ```
 
 ## Why the repository is hyphenated and the package is not
@@ -110,7 +115,7 @@ as the override contract below states.
 | --- | --- | --- |
 | `deepseek-flash` | `high` | the DSH patch names `reasoningEffort: high`, the Codex route passes `model_reasoning_effort=high`, and Claude Code gets `CLAUDE_CODE_EFFORT_LEVEL=high` |
 | `dots3-note-prev` | `high` | the Dots API exposes one thinking level; the DSH overlay declares every thinking level against the wire's `max` value and names `reasoningEffort: high`, and the Codex route passes `high` |
-| `qwen3.8-27b` | `medium` | the balanced level, not the wire's highest `xhigh`; the wire still accepts `low` and `xhigh` as overrides |
+| `qwen3.8-27b` | `none` | measured, not chosen: at `medium` this endpoint spent the whole completion budget on its reasoning channel and returned no answer on more than 1,800 logged calls, while `none` answered. The DSH patch names `reasoningEffort: "off"`; the Codex route passes its lowest level, `minimal`, because Codex has no `off` spelling. `low`/`xhigh` remain available as overrides |
 | `gpt-6.1-sol` / `gpt-6.1-terra` | the model's own default | no `reasoningEffort` field is sent |
 | `claude-opus-5-5` / `claude-sonnet-5-5` | the model's own default | no `reasoningEffort` field is sent |
 
@@ -146,18 +151,19 @@ a checkout is a bug; report it so it can be moved here.
 ## Verification
 
 ```bash
-python3 repos/agent-common/check_model_catalog.py
-python3 repos/agent-common/check_llm_policy.py
-python3 repos/agent-common/check_shared_package.py
-python3 repos/agent-common/check_cross_repo_consistency.py
-python3 -m unittest discover -s repos/agent-common -p 'test_*.py'
+make -C repos/agent-common check         # the gate: compile, data checks, suite
+make -C repos/agent-common sync-check    # release only: also compares checkouts
 ```
 
-The checks read the `agent-common/agent_common/` package inside each sibling
-checkout's submodule.  `check_shared_package.py` hashes every file in that
-package (excluding `__pycache__`), so the checks fail if a checkout is not
-initialized or if any shared module — not only the catalog and the retry
-policy — was modified locally.
+`make check` is the gate every consumer runs; it validates the canonical data
+files, imports the shared loader that consumes them, and runs the suite with a
+scratch directory inside the checkout.  `make sync-check` additionally compares
+the three submodule copies and probes their loaders, which is a release-time
+operation: while a canonical edit is rolled out the checkouts legitimately pin
+the previous commit, and a gate that failed during every bump would be ignored.
+
+Byte identity between a checkout's submodule copy and this repository is
+guaranteed by the pinned gitlink; it is not a property a script needs to hash.
 
 ## Shared logic modules
 

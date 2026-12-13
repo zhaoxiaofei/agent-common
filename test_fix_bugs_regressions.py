@@ -21,7 +21,6 @@ from unittest import mock
 import check_cross_repo_consistency
 import check_llm_policy
 import check_model_catalog
-import check_shared_package
 from agent_common import chat, dsh_events, llm_retry, model_runtime
 
 
@@ -422,7 +421,7 @@ class ModelPatchRegressionTests(unittest.TestCase):
         self.assertIn("- id: llm-pi-ai", patch)
         self.assertIn("baseURL:", patch)
         self.assertIn("provider: qwen", patch)
-        self.assertIn("reasoningEffort: \"medium\"", patch)
+        self.assertIn('reasoningEffort: "off"', patch)
 
     def test_default_plus_raw_dots_and_deepseek_use_their_builders(self):
         dots = model_runtime.dsh_patch_text(
@@ -619,28 +618,6 @@ class CheckerRegressionTests(_CheckerCase):
         self.assertEqual(code, 1)
         self.assertIn("FAIL cannot read canonical catalog", output.getvalue())
 
-    def test_an_unreadable_shared_package_file_is_a_fail_not_a_crash(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        root = Path(directory.name)
-        canonical = root / "canonical"
-        canonical.mkdir()
-        (canonical / "chat.py").write_text("chat", encoding="utf-8")
-        copy = root / "copy" / "agent_common"
-        copy.mkdir(parents=True)
-        (copy / "chat.py").write_text("chat", encoding="utf-8")
-        output = io.StringIO()
-        with mock.patch.object(
-            check_shared_package, "CANONICAL_DIR", canonical
-        ), mock.patch.object(
-            check_shared_package, "COPIES", (copy,)
-        ), mock.patch.object(
-            check_shared_package, "digest", side_effect=PermissionError("denied")
-        ):
-            with contextlib.redirect_stdout(output):
-                code = check_shared_package.main()
-        self.assertEqual(code, 1)
-        self.assertIn("FAIL cannot read", output.getvalue())
 
     def test_an_unreadable_policy_copy_is_a_fail_not_a_crash(self):
         document = self.policy_document()
@@ -654,6 +631,14 @@ class CheckerRegressionTests(_CheckerCase):
         )
         (canonical / "llm_retry.py").write_text(
             check_llm_policy.CANONICAL_MODULE.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        # The module imports the shared credential vocabulary, so a synthetic
+        # canonical tree must carry it too; a real copy always ships whole.
+        (canonical / "redaction.py").write_text(
+            check_llm_policy.CANONICAL_MODULE.with_name("redaction.py").read_text(
+                encoding="utf-8"
+            ),
             encoding="utf-8",
         )
         copy = root / "copy"

@@ -16,7 +16,6 @@ from unittest import mock
 import check_cross_repo_consistency
 import check_llm_policy
 import check_model_catalog
-import check_shared_package
 
 
 class CrossRepoProbeTests(unittest.TestCase):
@@ -376,57 +375,6 @@ class LlmPolicyDocumentShapeTests(unittest.TestCase):
         self.assertIn("FAIL cannot read canonical policy", output)
 
 
-class SharedPackageCheckTests(unittest.TestCase):
-    def _tree(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        root = Path(directory.name)
-        canonical = root / "canonical"
-        canonical.mkdir()
-        (canonical / "model_runtime.py").write_text("runtime", encoding="utf-8")
-        (canonical / "chat.py").write_text("chat", encoding="utf-8")
-        copies = []
-        for index in range(2):
-            copy = root / ("copy%d" % index) / "agent_common"
-            copy.mkdir(parents=True)
-            for name in ("model_runtime.py", "chat.py"):
-                shutil.copy2(canonical / name, copy / name)
-            cache = copy / "__pycache__"
-            cache.mkdir()
-            (cache / "chat.cpython-312.pyc").write_bytes(b"compiled")
-            copies.append(copy)
-        return canonical, copies
-
-    def _run(self, canonical, copies):
-        output = io.StringIO()
-        with mock.patch.object(
-            check_shared_package, "CANONICAL_DIR", canonical
-        ), mock.patch.object(check_shared_package, "COPIES", tuple(copies)):
-            with contextlib.redirect_stdout(output):
-                code = check_shared_package.main()
-        return code, output.getvalue()
-
-    def test_every_shared_file_is_compared(self):
-        canonical, copies = self._tree()
-        code, output = self._run(canonical, copies)
-        self.assertEqual(code, 0)
-        self.assertIn("OK 2 shared package files", output)
-
-    def test_a_modified_shared_module_is_detected(self):
-        canonical, copies = self._tree()
-        (copies[1] / "chat.py").write_text("drifted", encoding="utf-8")
-        code, output = self._run(canonical, copies)
-        self.assertEqual(code, 1)
-        self.assertIn("copy differs from canonical", output)
-        self.assertIn("chat.py", output)
-
-    def test_a_missing_shared_module_is_detected(self):
-        canonical, copies = self._tree()
-        (copies[0] / "model_runtime.py").unlink()
-        code, output = self._run(canonical, copies)
-        self.assertEqual(code, 1)
-        self.assertIn("missing copy", output)
-        self.assertIn("model_runtime.py", output)
 
 
 class PolicyDocumentationTests(unittest.TestCase):

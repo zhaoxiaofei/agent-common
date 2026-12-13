@@ -35,6 +35,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+if __package__:  # imported as agent_common.<module>: the normal path
+    from . import redaction as _redaction
+else:  # imported as a bare file, outside the package
+    try:
+        import redaction as _redaction
+    except ImportError:  # the package directory is not on sys.path either
+        import importlib.util as _ilu
+        import pathlib as _pl
+
+        _spec = _ilu.spec_from_file_location(
+            "_agent_common_redaction", _pl.Path(__file__).with_name("redaction.py")
+        )
+        _redaction = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_redaction)
+
+
 if __package__:
     from .llm_retry import (
         DOTS_WIRE_EFFORT,
@@ -341,18 +357,9 @@ def _safe_endpoint_text(text: str) -> str:
 
 
 def _query_pairs(query: str) -> list:
-    """Parse a query string, also treating ``;`` as a separator.
+    """Parse a query string, also treating ``;`` as a separator (shared predicate)."""
 
-    ``parse_qsl`` only splits on ``&``, so a legacy ``x=1;api_key=SECRET`` query
-    kept the credential inside one value and every credential predicate missed
-    it.  A malformed query yields no pairs: it is not safe to forward blindly.
-    """
-    try:
-        return urllib.parse.parse_qsl(
-            str(query or "").replace(";", "&"), keep_blank_values=True
-        )
-    except ValueError:
-        return []
+    return _redaction.query_pairs(query)
 
 
 def _textual_userinfo_is_credential(text: str) -> bool:
@@ -609,96 +616,47 @@ def split_endpoint_credentials(url: str) -> Tuple[str, str]:
                 continue
             kept.append((key, value))
     query = urllib.parse.urlencode(kept) if kept else ""
+    fragment = parsed.fragment
+    if fragment:
+        # A fragment is never sent to the server, so a credential there cannot
+        # authenticate anything -- but the URL itself is written to the patch,
+        # the argv and the run record, so the secret must still be split out.
+        fragment_pairs = _query_pairs(fragment)
+        kept_fragment = []
+        dropped = False
+        for key, value in fragment_pairs:
+            if _credential_key(key):
+                if not secret:
+                    secret = value
+                dropped = True
+                continue
+            kept_fragment.append((key, value))
+        if dropped:
+            fragment = urllib.parse.urlencode(kept_fragment) if kept_fragment else ""
     return (
         urllib.parse.urlunsplit(
-            (parsed.scheme, netloc, parsed.path, query, parsed.fragment)
+            (parsed.scheme, netloc, parsed.path, query, fragment)
         ),
         secret,
     )
 
 
 #: Credential-looking names, compared after lowercasing and dropping every
-#: non-alphanumeric character.  This is the one predicate shared by the query
-#: splitter, the endpoint validator and the prep-object redactor, so a spelling
-#: cannot be a credential in one path and an ordinary parameter in another.
-_CREDENTIAL_KEY_NAMES = frozenset(
-    {
-        "key",
-        "apikey",
-        "apikeys",
-        "xapikey",
-        "token",
-        "tokens",
-        "accesstoken",
-        "accesstokens",
-        "authtoken",
-        "authtokens",
-        "apitoken",
-        "apitokens",
-        "secret",
-        "secrets",
-        "secretkey",
-        "secretkeys",
-        "privatekey",
-        "privatekeys",
-        "clientsecret",
-        "clientsecrets",
-        "password",
-        "passwords",
-        "passwd",
-        "passwds",
-        "credential",
-        "credentials",
-        "authorization",
-        "authorizations",
-        "auth",
-        "bearer",
-        "accesskey",
-        "accesskeys",
-        "accesskeyid",
-        "subscriptionkey",
-        # Signed-URL / browser-session spellings.  AWS presigned URLs carry
-        # ``X-Amz-Signature`` and signed gateway URLs commonly carry
-        # ``signature``/``sig``; neither is an ordinary generation parameter.
-        "signature",
-        "signatures",
-        "sig",
-        "sigs",
-        "cookie",
-        "cookies",
-        "refreshtoken",
-        "refreshtokens",
-    }
-)
-_CREDENTIAL_KEY_SUFFIXES = (
-    "_key",
-    "_token",
-    "_secret",
-    "_password",
-    "_passwd",
-    "_credential",
-    "_credentials",
-    "_authorization",
-    "_auth",
-    "_apikey",
-    "_signature",
-    "_sig",
-    "_cookie",
-)
+#: non-alphanumeric character.  The vocabulary is data
+#: (``credential_names.json``) and the predicate lives in
+#: :mod:`agent_common.redaction`, so a spelling cannot be a credential in one
+#: path and an ordinary parameter in another.  The module-level names stay
+#: assignable: a consumer that must add a spelling extends the tuple its own
+#: predicate reads, and every other module still sees the canonical list.
+_CREDENTIAL_KEY_NAMES = _redaction.CREDENTIAL_KEY_NAMES
+_CREDENTIAL_KEY_SUFFIXES = _redaction.CREDENTIAL_KEY_SUFFIXES
 
 
 def _credential_key(name: Any) -> bool:
     """Whether a query/prep key looks like it carries a credential."""
-    text = str(name or "").strip().lower()
-    compact = "".join(character for character in text if character.isalnum())
-    if compact in _CREDENTIAL_KEY_NAMES:
-        return True
-    # Dotted and slashed spellings (``db.password``, ``db/password``) name the
-    # same field as ``db_password``; normalising only ``-``/space missed them.
-    normalized = text
-    for separator in ("-", " ", ".", "/"):
-        normalized = normalized.replace(separator, "_")
-    return normalized.endswith(_CREDENTIAL_KEY_SUFFIXES)
+    return _redaction.credential_key(
+        name, names=_CREDENTIAL_KEY_NAMES, suffixes=_CREDENTIAL_KEY_SUFFIXES
+    )
 
 
 def _secret_query_key(name: str) -> bool:
@@ -725,7 +683,8 @@ def endpoint_credentials(url: str) -> str:
 
     Example:
         ``endpoint_credentials("https://host/v1?api_key=x")`` returns
-        ``"query parameter 'api_key'"``.
+        ``"query parameter 'api_key'"`` and ``"https://host/v1#api_key=x"``
+        returns ``"fragment parameter 'api_key'"``.
 
     Counterexample:
         ``?model=x`` is not a credential and returns ``""``.
@@ -746,6 +705,9 @@ def endpoint_credentials(url: str) -> str:
     for key, _value in _query_pairs(parsed.query):
         if _credential_key(key):
             return "query parameter %r" % key
+    for key, _value in _query_pairs(parsed.fragment):
+        if _credential_key(key):
+            return "fragment parameter %r" % key
     return ""
 
 
@@ -754,7 +716,9 @@ def endpoint_credentials(url: str) -> str:
 #: vocabulary).  Defined before the import-time catalog load below, which
 #: cannot yet use ``REASONING_EFFORT_LEVELS`` declared later in the module.
 _CATALOG_DEFAULT_LEVELS = frozenset(
-    {"minimal", "low", "medium", "high", "xhigh", "max"}
+    # "none"/"off" are levels a deployment may serve: a model that reasons
+    # until the completion budget runs out must be able to declare "off".
+    {"none", "off", "minimal", "low", "medium", "high", "xhigh", "max"}
 )
 
 
@@ -1347,6 +1311,22 @@ def normalize_reasoning_effort(model: Any, level: str) -> str:
     return (_EFFORT_WIRE_LEVELS.get(family) or {}).get(text, text)
 
 
+#: Codex documents ``minimal|low|medium|high``; it has no ``off``/``none``
+#: spelling.  A deployment that serves no reasoning (the catalog says ``none``,
+#: which normalises to ``off``) is therefore asked for Codex's lowest level
+#: instead of a value the CLI may reject.  The DSH overlay keeps ``off`` because
+#: its generated provider block declares that key explicitly.
+_CODEX_EFFORT_FALLBACK = "minimal"
+
+
+def _codex_wire_effort(level: Any) -> str:
+    """The effort value to pass to ``codex -c`` for a generic level."""
+    text = str(level or "").strip().lower()
+    if text in {"none", "off"}:
+        return _CODEX_EFFORT_FALLBACK
+    return str(level)
+
+
 def agent_choice(value: Any) -> str:
     """Normalize an operator spelling for a harness or model name.
 
@@ -1511,7 +1491,8 @@ def default_reasoning_level(model: Any) -> Optional[str]:
     Example:
         ``default_reasoning_level("deepseek-flash") == "high"``,
         ``default_reasoning_level("dots3-note-prev") == "high"`` and
-        ``default_reasoning_level("qwen3.8-27b") == "medium"``.
+        ``default_reasoning_level("qwen3.8-27b") == "none"`` (the level that
+        actually answers; see the catalog evidence block).
 
     Counterexample:
         ``default_reasoning_level("gpt-sol")`` and
@@ -4061,7 +4042,7 @@ def codex_provider_args(
             ),
             _codex_config(
                 "model_reasoning_effort",
-                settings["effort"] or DEEPSEEK_DEFAULT_EFFORT,
+                _codex_wire_effort(settings["effort"] or DEEPSEEK_DEFAULT_EFFORT),
             ),
         ]
         return [item for pair in (["-c", value] for value in values) for item in pair]
@@ -4086,7 +4067,8 @@ def codex_provider_args(
                 int(settings["context_window"] or QWEN_CONTEXT_WINDOW),
             ),
             _codex_config(
-                "model_reasoning_effort", settings["effort"] or QWEN_DEFAULT_EFFORT
+                "model_reasoning_effort",
+                _codex_wire_effort(settings["effort"] or QWEN_DEFAULT_EFFORT),
             ),
         ]
         return [item for pair in (["-c", value] for value in values) for item in pair]

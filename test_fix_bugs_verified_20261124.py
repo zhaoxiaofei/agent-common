@@ -272,7 +272,7 @@ class CatalogValidationTests(unittest.TestCase):
             self._reload_with(default_reasoning_level="banana")
         self.assertIn("default_reasoning_level", str(caught.exception))
         # Atomic: the previous catalog value is still in place.
-        self.assertEqual(model_runtime.QWEN_DEFAULT_EFFORT, "medium")
+        self.assertEqual(model_runtime.QWEN_DEFAULT_EFFORT, "none")
 
     def test_an_infinite_capacity_is_a_config_error_not_an_overflow(self):
         with self.assertRaises(model_runtime.ConfigError) as caught:

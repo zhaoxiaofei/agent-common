@@ -432,13 +432,28 @@ class DocumentationTests(unittest.TestCase):
                 {"CLAUDE_CODE_EFFORT_LEVEL": "high"},
             )
 
-    def test_the_api_import_example_lists_pausetime(self):
+    def test_the_api_import_example_lists_every_public_module(self):
+        """Every public module is named by the documented import.
+
+        The earlier form pinned one literal ordering, so adding a module failed
+        the test without telling the reader what to add, and a module could
+        still be absent from the example as long as the prefix matched.
+        """
+        import pkgutil
+
+        import agent_common
+
         text = (HERE / "API.md").read_text(encoding="utf-8")
-        self.assertIn(
-            "from agent_common import chat, dsh_events, model_runtime, "
-            "llm_retry, agent_cli, recovery, pausetime",
-            text,
-        )
+        start = text.index("from agent_common import")
+        end = text.index("```", start)
+        block = text[start:end]
+        modules = {
+            module.name
+            for module in pkgutil.iter_modules(agent_common.__path__)
+            if not module.name.startswith("_")
+        }
+        missing = sorted(name for name in modules if name not in block)
+        self.assertEqual(missing, [], "API.md import example omits: %r" % missing)
 
 
 class PolicyCheckerAdapterTests(unittest.TestCase):

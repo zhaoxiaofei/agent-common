@@ -57,6 +57,12 @@ class RunDirectoryCollectionTests(unittest.TestCase):
         if importlib.util.find_spec("pytest") is None:
             self.skipTest("pytest is not installed")
         root = Path(__file__).resolve().parent
+        # ``debug_runs/`` is git-ignored: a clean checkout has none, and passing
+        # the literal path makes pytest exit 4 ("file or directory not found"),
+        # which is neither 0 nor 5.  The copy-collection hazard this proves only
+        # exists where a run directory exists.
+        if not (root / "debug_runs").is_dir():
+            self.skipTest("no debug_runs directory in this checkout")
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         completed = subprocess.run(

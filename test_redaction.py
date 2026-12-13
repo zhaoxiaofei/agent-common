@@ -1,0 +1,130 @@
+"""The credential vocabulary is one file, one predicate, one answer.
+
+Before :mod:`agent_common.redaction` existed each of ``model_runtime``,
+``recovery`` and ``llm_retry`` carried its own frozenset and its own predicate.
+They drifted: ``tokens`` was a credential in two of the three, and the retry
+proxy did not split a dotted ``db.password`` key, so the same secret could be
+masked in a journal and forwarded by the proxy.  These tests fail if the
+vocabulary is forked again.
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from agent_common import llm_retry, model_runtime, recovery, redaction
+
+HERE = Path(__file__).resolve().parent
+PACKAGE = HERE / "agent_common"
+
+
+class OneVocabularyTests(unittest.TestCase):
+    def test_the_json_file_loads_without_a_problem(self):
+        names, suffixes, problem = redaction.load_vocabulary()
+        self.assertEqual(problem, "")
+        self.assertIn("password", names)
+        self.assertIn("_token", suffixes)
+
+    def test_the_file_is_the_loaded_vocabulary(self):
+        document = json.loads(
+            (PACKAGE / "credential_names.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            sorted(document["names"]), sorted(redaction.CREDENTIAL_KEY_NAMES)
+        )
+        self.assertEqual(
+            list(document["suffixes"]), list(redaction.CREDENTIAL_KEY_SUFFIXES)
+        )
+
+    def test_all_three_modules_share_the_vocabulary(self):
+        self.assertEqual(
+            model_runtime._CREDENTIAL_KEY_NAMES, redaction.CREDENTIAL_KEY_NAMES
+        )
+        self.assertEqual(
+            recovery._CREDENTIAL_KEY_NAMES, redaction.CREDENTIAL_KEY_NAMES
+        )
+        self.assertEqual(
+            llm_retry._CREDENTIAL_QUERY_NAMES, redaction.CREDENTIAL_KEY_NAMES
+        )
+
+    def test_no_module_carries_its_own_frozenset(self):
+        """A literal ``= frozenset(`` beside a credential name is a fork."""
+        for name in ("model_runtime.py", "recovery.py", "llm_retry.py"):
+            text = (PACKAGE / name).read_text(encoding="utf-8")
+            self.assertNotIn(
+                "_CREDENTIAL_KEY_NAMES = frozenset(",
+                text,
+                "%s re-defines the credential vocabulary" % name,
+            )
+            self.assertNotIn(
+                "_CREDENTIAL_QUERY_NAMES = frozenset(",
+                text,
+                "%s re-defines the credential vocabulary" % name,
+            )
+
+
+class SharedPredicateTests(unittest.TestCase):
+    def test_a_dotted_credential_key_is_a_credential_on_every_path(self):
+        for name in ("db.password", "db/password", "db-password", "db password"):
+            self.assertTrue(model_runtime._credential_key(name), name)
+            self.assertTrue(recovery._credential_key(name), name)
+            self.assertTrue(llm_retry._credential_query_key(name), name)
+
+    def test_signed_url_spellings_are_credentials(self):
+        for name in (
+            "X-Amz-Signature",
+            "X-Amz-Credential",
+            "X-Amz-Security-Token",
+            "X-Goog-Signature",
+            "X-Goog-Credential",
+        ):
+            self.assertTrue(model_runtime._credential_key(name), name)
+            self.assertTrue(recovery._credential_key(name), name)
+            self.assertTrue(llm_retry._credential_query_key(name), name)
+
+    def test_generation_counters_are_not_credentials(self):
+        """``max_tokens``/``prompt_tokens``/``tokens`` are counters, not secrets."""
+        for name in ("max_tokens", "prompt_tokens", "completion_tokens", "tokens"):
+            self.assertFalse(model_runtime._credential_key(name), name)
+            self.assertFalse(recovery._credential_key(name), name)
+            self.assertFalse(llm_retry._credential_query_key(name), name)
+
+
+class ExtensionPointTests(unittest.TestCase):
+    def test_an_extended_vocabulary_reaches_the_predicate(self):
+        """The module global stays assignable, so a live extension still works."""
+        original = model_runtime._CREDENTIAL_KEY_NAMES
+        try:
+            # A plain list of ordinary spellings: the predicate compacts it,
+            # so a hyphenated addition still matches the compacted input.
+            model_runtime._CREDENTIAL_KEY_NAMES = list(original) + ["x-custom-ticket"]
+            self.assertTrue(model_runtime._credential_key("x-custom-ticket"))
+        finally:
+            model_runtime._CREDENTIAL_KEY_NAMES = original
+        self.assertFalse(model_runtime._credential_key("x-custom-ticket"))
+
+
+class FailClosedTests(unittest.TestCase):
+    def test_a_missing_vocabulary_reports_a_problem_and_still_masks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            names, suffixes, problem = redaction.load_vocabulary(
+                Path(directory) / "absent.json"
+            )
+        self.assertTrue(problem)
+        self.assertIn("password", names)
+        self.assertIn("_token", suffixes)
+
+    def test_a_malformed_vocabulary_does_not_raise(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "credential_names.json"
+            path.write_text("{not json", encoding="utf-8")
+            names, _suffixes, problem = redaction.load_vocabulary(path)
+        self.assertTrue(problem)
+        self.assertIn("token", names)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
+from agent_common import dsh_events
 from agent_common.dsh_events import (
     line_turn_end_failed,
     parse_event,
@@ -106,3 +108,77 @@ class TurnEndErrorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FailureClassificationTests(unittest.TestCase):
+    """A failure is classified and redacted before it is stored."""
+
+    def event(self, message, code="TRANSPORT", kind="error"):
+        return {
+            "type": "turn_end",
+            "reason": {"kind": kind, "code": code, "error": {"message": message}},
+        }
+
+    def test_transport_is_retryable(self):
+        failure = dsh_events.classify_turn_end(
+            self.event("DeepSeek Messages transport failed")
+        )
+        self.assertEqual(failure.kind, dsh_events.FAILURE_TRANSPORT)
+        self.assertTrue(failure.retryable)
+
+    def test_rate_limit_and_timeout_are_retryable(self):
+        for message, kind in (
+            ("429 Too Many Requests", dsh_events.FAILURE_RATE_LIMIT),
+            ("quota exceeded", dsh_events.FAILURE_RATE_LIMIT),
+            ("request timed out", dsh_events.FAILURE_TIMEOUT),
+        ):
+            failure = dsh_events.classify_turn_end(self.event(message, code=""))
+            self.assertEqual(failure.kind, kind, message)
+            self.assertTrue(failure.retryable, message)
+
+    def test_auth_and_context_window_are_not_retryable(self):
+        auth = dsh_events.classify_turn_end(
+            self.event("401 invalid api key", code="AUTH")
+        )
+        self.assertEqual(auth.kind, dsh_events.FAILURE_AUTH)
+        self.assertFalse(auth.retryable)
+        context = dsh_events.classify_turn_end(
+            self.event("maximum context length is 8192 tokens", code="")
+        )
+        self.assertEqual(context.kind, dsh_events.FAILURE_CONTEXT_WINDOW)
+        self.assertFalse(context.retryable)
+
+    def test_an_unclassified_failure_is_not_retryable_by_default(self):
+        failure = dsh_events.classify_turn_end(
+            self.event("something odd happened", code="")
+        )
+        self.assertEqual(failure.kind, dsh_events.FAILURE_UNKNOWN)
+        self.assertFalse(failure.retryable)
+
+    def test_a_successful_turn_has_no_failure(self):
+        self.assertIsNone(
+            dsh_events.classify_turn_end({"type": "turn_end", "status": "ok"})
+        )
+        self.assertIsNone(dsh_events.classify_turn_end({"type": "text"}))
+
+    def test_a_credential_in_the_message_is_redacted(self):
+        failure = dsh_events.classify_turn_end(
+            self.event(
+                "transport failed for https://user:pw@api.example/v1?api_key=S"
+            )
+        )
+        self.assertNotIn("pw@", failure.message)
+        self.assertNotIn("api_key=S", failure.message)
+        self.assertNotIn("pw@", failure.as_record()["excerpt"])
+
+    def test_the_status_code_survives(self):
+        failure = dsh_events.classify_turn_end(
+            self.event("upstream returned HTTP 503", code="")
+        )
+        self.assertEqual(failure.detail.get("status"), 503)
+        self.assertEqual(failure.kind, dsh_events.FAILURE_CAPACITY)
+
+    def test_the_record_is_json_safe(self):
+        failure = dsh_events.classify_turn_end(self.event("boom", code=""))
+        json.dumps(failure.as_record())
+        self.assertIn("not retryable", failure.one_line())

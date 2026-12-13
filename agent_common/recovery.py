@@ -33,6 +33,22 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+if __package__:  # imported as agent_common.<module>: the normal path
+    from . import redaction as _redaction
+else:  # imported as a bare file, outside the package
+    try:
+        import redaction as _redaction
+    except ImportError:  # the package directory is not on sys.path either
+        import importlib.util as _ilu
+        import pathlib as _pl
+
+        _spec = _ilu.spec_from_file_location(
+            "_agent_common_redaction", _pl.Path(__file__).with_name("redaction.py")
+        )
+        _redaction = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_redaction)
+
+
 try:  # POSIX advisory locking; the in-process lock still covers non-POSIX hosts.
     import fcntl
 except ImportError:  # pragma: no cover - Windows
@@ -70,85 +86,21 @@ THRESHOLD_EXIT_CODE = 6
 _CODE_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$")
 
 #: Credential-looking names, normalised by lowercasing and dropping every
-#: non-alphanumeric character.  ``recovery`` deliberately stays dependency-free,
-#: so this mirrors ``model_runtime._credential_key`` instead of importing it.
-#: Generation counters (``max_tokens``, ``prompt_tokens``, ...) are *not*
-#: credentials and stay readable: only the singular ``token`` spelling and the
-#: ``_token`` suffix are secrets.
-_CREDENTIAL_KEY_NAMES = frozenset(
-    {
-        "key",
-        "apikey",
-        "apikeys",
-        "xapikey",
-        "token",
-        "accesstoken",
-        "accesstokens",
-        "authtoken",
-        "authtokens",
-        "apitoken",
-        "apitokens",
-        "secret",
-        "secrets",
-        "secretkey",
-        "secretkeys",
-        "privatekey",
-        "privatekeys",
-        "clientsecret",
-        "clientsecrets",
-        "password",
-        "passwords",
-        "passwd",
-        "passwds",
-        "credential",
-        "credentials",
-        "authorization",
-        "authorizations",
-        "auth",
-        "bearer",
-        "accesskey",
-        "accesskeys",
-        "accesskeyid",
-        "subscriptionkey",
-        "signature",
-        "signatures",
-        "sig",
-        "sigs",
-        "cookie",
-        "cookies",
-        "refreshtoken",
-        "refreshtokens",
-    }
-)
-_CREDENTIAL_KEY_SUFFIXES = (
-    "_key",
-    "_token",
-    "_secret",
-    "_password",
-    "_passwd",
-    "_credential",
-    "_credentials",
-    "_authorization",
-    "_auth",
-    "_apikey",
-    "_signature",
-    "_sig",
-    "_cookie",
-)
+#: non-alphanumeric character.  The vocabulary is shared data
+#: (``credential_names.json``) and the predicate lives in
+#: :mod:`agent_common.redaction`, so a secret cannot be masked in one path and
+#: written to a journal in another.  Generation counters (``max_tokens``,
+#: ``prompt_tokens``, ...) are *not* credentials and stay readable: their
+#: compact spelling is absent from the vocabulary and they match no suffix.
+_CREDENTIAL_KEY_NAMES = _redaction.CREDENTIAL_KEY_NAMES
+_CREDENTIAL_KEY_SUFFIXES = _redaction.CREDENTIAL_KEY_SUFFIXES
 
 
 def _credential_key(name: Any) -> bool:
     """Whether a mapping/assignment key looks like it carries a credential."""
-    text = str(name or "").strip().lower()
-    compact = "".join(character for character in text if character.isalnum())
-    if compact in _CREDENTIAL_KEY_NAMES:
-        return True
-    # Dotted and slashed spellings (``db.password``, ``db/password``) name the
-    # same field as ``db_password``; normalising only ``-``/space missed them.
-    normalized = text
-    for separator in ("-", " ", ".", "/"):
-        normalized = normalized.replace(separator, "_")
-    return normalized.endswith(_CREDENTIAL_KEY_SUFFIXES)
+    return _redaction.credential_key(
+        name, names=_CREDENTIAL_KEY_NAMES, suffixes=_CREDENTIAL_KEY_SUFFIXES
+    )
 
 
 #: The key/separator of a credential assignment in free text (``token=...``,
@@ -196,12 +148,7 @@ _OPAQUE_URI_SCHEMES = frozenset(
 
 
 def _query_pairs(query: str) -> List[Tuple[str, str]]:
-    try:
-        return urllib.parse.parse_qsl(
-            str(query or "").replace(";", "&"), keep_blank_values=True
-        )
-    except ValueError:
-        return []
+    return _redaction.query_pairs(query)
 
 
 def _redact_query_component(component: str) -> str:
@@ -410,6 +357,107 @@ OUTCOMES = (
     "failed",        # recovery itself failed; work is incomplete
     "terminated",    # diagnostic above the configured fail tier
 )
+
+
+#: Canonical run statuses.  A caller may still pass free text ("interrupted
+#: (operator)" appears in real journals); the original is preserved in
+#: ``status_detail`` and the machine-readable ``status`` becomes the canonical
+#: family, so a reader no longer has to string-match prose to find interrupted
+#: runs.
+RUN_STATUSES = (
+    "in_progress",
+    "completed",
+    "partial",
+    "failed",
+    "blocked",
+    "interrupted",
+    "start_failed",
+)
+
+#: Outcomes that need no human review: the run continued on its own.
+NO_REVIEW_OUTCOMES = frozenset({"recorded", "continued", "retried", "recovered"})
+
+
+def normalize_status(value: Any) -> Tuple[str, str]:
+    """Split a run status into ``(canonical status, free-text detail)``.
+
+    A canonical spelling keeps an empty detail; an ``interrupted ...`` variant
+    collapses to ``interrupted`` with the original text as the detail; any other
+    unknown value is reported as ``failed`` -- a run whose end state is not
+    understood is not a completed run.
+
+    Example:
+        ``normalize_status("interrupted (operator)") ==
+        ("interrupted", "interrupted (operator)")``.
+
+    Counterexample:
+        ``normalize_status("Completed")`` returns ``("completed", "")``; the
+        canonical spelling is lowercase and the detail is only for a variant.
+    """
+    text = str(value or "").strip()
+    lowered = text.lower()
+    if not lowered:
+        return ("failed", "no status was recorded")
+    if lowered in RUN_STATUSES:
+        return (lowered, "")
+    if lowered.startswith("interrupted"):
+        return ("interrupted", text)
+    return ("failed", text)
+
+
+def review_required(outcome: Any, code: str = "") -> bool:
+    """Whether a human must review a recovery record.
+
+    Derived from the consequence, by exclusion: a record whose outcome let the
+    run continue (``recorded``/``continued``/``retried``/``recovered``) needs no
+    review; every other outcome -- including one this module has never seen --
+    does.  The diagnostic code is accepted for a caller that wants to add its
+    own policy but is not consulted here.
+
+    Example:
+        ``review_required("degraded") is True`` and
+        ``review_required("retried") is False``.
+
+    Counterexample:
+        ``review_required("recovered")`` is ``False`` but does not mean every
+        check ran; a skipped check carries its own ``CHECKS_SKIPPED`` record.
+    """
+    _ = code
+    return str(outcome or "").strip().lower() not in NO_REVIEW_OUTCOMES
+
+
+def audit_gaps(record: Any) -> List[str]:
+    """The required audit fields ``record`` leaves empty, as short sentences.
+
+    A degraded record without omissions, affected outputs or a validation line
+    is not auditable: a reader cannot tell what was skipped or what was checked.
+    The renderer prints these gaps, and the schema test asserts that the
+    documented call path produces none.
+
+    Example:
+        A degraded record with no omissions yields
+        ``["degraded result without omissions"]``.
+
+    Counterexample:
+        A ``retried`` record is not expected to name omissions: the retry is the
+        outcome, and only ``recovery_action`` is required of it.
+    """
+    outcome = str(getattr(record, "outcome", "") or "").strip().lower()
+    gaps: List[str] = []
+    if outcome in {"degraded", "exhausted", "failed", "terminated"}:
+        if not list(getattr(record, "omissions", ()) or ()):
+            gaps.append("%s result without omissions" % outcome)
+        if not list(getattr(record, "affected_outputs", ()) or ()):
+            gaps.append("%s result without affected outputs" % outcome)
+        if not str(getattr(record, "validation", "") or "").strip():
+            gaps.append("%s result without a validation line" % outcome)
+    if outcome == "skipped" and not list(getattr(record, "omissions", ()) or ()):
+        gaps.append("skipped result without omissions")
+    if not str(getattr(record, "recovery_action", "") or "").strip():
+        gaps.append("no recovery action recorded")
+    if review_required(outcome) and not getattr(record, "human_review", False):
+        gaps.append("a review-required outcome is not flagged for review")
+    return gaps
 
 
 class RecoveryPolicyError(ValueError):
@@ -1175,6 +1223,32 @@ class RecoveryJournal:
         }
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
+            # A previous start that never finalized leaves run.json saying
+            # "in_progress" for ever: a status reader then cannot tell a live
+            # run from a crashed one.  Preserve that manifest and record the
+            # interruption rather than silently overwriting the evidence.
+            try:
+                previous = json.loads(self.run_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError):
+                previous = None
+            if isinstance(previous, dict) and previous.get("status") == "in_progress":
+                superseded = {
+                    "run_id": previous.get("run_id") or self.run_id,
+                    "status": "interrupted",
+                    "status_detail": "interrupted (superseded by a new start)",
+                    "started_at": previous.get("started_at"),
+                    "finished_at": started_at,
+                    "metadata": previous.get("metadata"),
+                }
+                _atomic_write_text(
+                    self.directory / "run.superseded.json",
+                    json.dumps(
+                        _json_safe(superseded),
+                        indent=2,
+                        sort_keys=True,
+                        allow_nan=False,
+                    ),
+                )
             _atomic_write_text(
                 self.run_path,
                 json.dumps(
@@ -1400,9 +1474,11 @@ class RecoveryJournal:
         cleanup.
         """
         self.flush_pending()
+        canonical_status, status_detail = normalize_status(status)
         manifest = {
             "run_id": self.run_id,
-            "status": status,
+            "status": canonical_status,
+            "status_detail": status_detail,
             "started_at": self._started_at
             or (self.metadata or {}).get("started_at")
             or None,
@@ -1438,7 +1514,7 @@ class RecoveryJournal:
                     manifest["started_at"] = existing.get("started_at")
                 if manifest["started_at"]:
                     break
-        self.status = status
+        self.status = canonical_status
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             _atomic_write_text(
@@ -2425,10 +2501,15 @@ def render_run_markdown(
     # a code span whose fence is longer than any backtick run in the value, so
     # it cannot forge a heading or an inline link.
     safe_run_id = _one_line(run_id)
+    canonical_status, status_detail = normalize_status(status)
     lines = [
         "## Run %s" % _inline_code(safe_run_id),
         "",
-        "Status: **%s**" % _one_line(status),
+        "Status: **%s**" % _one_line(canonical_status),
+    ]
+    if status_detail:
+        lines.append("Status detail: %s" % _inline_code(_one_line(status_detail)))
+    lines = lines + [
         "",
         "- Started: %s" % (started_at or "not recorded"),
         "- Finished: %s" % (finished_at or "not recorded"),
@@ -2462,6 +2543,27 @@ def render_run_markdown(
         lines.append(
             "Human review needed for: %s" % (", ".join(review) if review else "no event")
         )
+        # A review flag without a checklist makes the reader re-read every
+        # record.  The checklist names the concrete things to look at: the
+        # omissions the record declared and the gaps it left in its own audit.
+        checklist = sorted(
+            {
+                "look at: %s" % gap
+                for item in items
+                for gap in audit_gaps(item)
+            }
+            | {
+                "omission: %s" % omission
+                for item in items
+                if item.needs_review
+                for omission in item.omissions
+            }
+        )
+        if checklist:
+            lines.extend(
+                ["", "### Review checklist", ""]
+                + ["- %s" % entry for entry in checklist]
+            )
         lines.extend(["", "### Recovery events", ""])
         for index, item in enumerate(items, 1):
             lines.append(item.to_markdown(index=index))
