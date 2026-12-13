@@ -9,8 +9,8 @@ import sys
 sys.path.insert(0, "/path/to/checkout/agent-common")
 
 from agent_common import (
-    agent_cli, chat, dsh_events, endpoint, errors, llm_retry, model_runtime,
-    pausetime, recovery, redaction, testperf,
+    agent_cli, catalog, chat, dsh_events, endpoint, errors, llm_retry,
+    model_runtime, pausetime, recovery, redaction, testperf,
 )
 ```
 
@@ -44,6 +44,28 @@ cannot make every run look modified.
 Counterexample: `describe()["commit"] == "unknown"` is a fact about the copy, not
 a licence to omit the field — record it and investigate why the copy lost its
 provenance.
+
+## `catalog` — the model catalog's validation and overlay
+
+`model_catalog.json` is the one place a model's context window, output caps,
+default reasoning level, provider route and base URL are declared.
+`overlay_catalog(models, path, missing_is_fatal=...)` validates the document and
+overlays it onto the caller's table; it owns no state, so the runtime stays the
+single owner of `AGENT_MODELS`.
+
+```python
+from agent_common import catalog
+
+secrets = catalog.overlay_catalog(
+    model_runtime.AGENT_MODELS, model_runtime._MODEL_CATALOG_PATH,
+    missing_is_fatal=False,
+)
+# {} (or {model: base_url_credential}); None when a missing catalog was tolerated
+```
+
+Counterexample: `None` is not "no secrets".  It means the overlay did not run (a
+checkout without a catalog and a non-fatal policy), and the caller must keep its
+previous secrets instead of overwriting them with an empty map.
 
 ## `endpoint` — endpoint URLs, credential splitting and record redaction
 

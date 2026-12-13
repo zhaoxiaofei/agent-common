@@ -1528,3 +1528,77 @@ class CodexEffortTranslationTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PAPER_AGENT_REASONING_EFFORT": "high"}):
             args = self.args("dots3-note-preview")
         self.assertIn('model_reasoning_effort="high"', args)
+
+
+class CatalogOverlayTests(unittest.TestCase):
+    """The catalog overlay owns no state: the caller's table is the state.
+
+    A malformed document raises the shared ``ConfigError``; a tolerated missing
+    catalog returns ``None`` and changes nothing, which the caller must read as
+    "keep your previous secrets", not as "no secrets".
+    """
+
+    def real_catalog(self):
+        return Path(__file__).resolve().parent / "agent_common" / "model_catalog.json"
+
+    def table(self):
+        """The runtime's table shape: one entry per catalog id, with its facts."""
+        document = json.loads(self.real_catalog().read_text(encoding="utf-8"))
+        return {
+            entry["id"]: {
+                "id": entry["id"],
+                "context_window": 1,
+                "max_tokens": 1,
+                "chat_max_tokens": 2,
+            }
+            for entry in document["models"]
+        }
+
+    def test_a_valid_catalog_overlays_the_callers_table(self):
+        from agent_common import catalog
+
+        table = self.table()
+        secrets = catalog.overlay_catalog(table, self.real_catalog(), missing_is_fatal=True)
+        self.assertIsInstance(secrets, dict)
+        qwen = next(entry for entry in table.values() if entry["id"] == "qwen3.8-27b")
+        self.assertEqual(qwen["context_window"], 150000)
+
+    def test_a_tolerated_missing_catalog_returns_none_and_changes_nothing(self):
+        from agent_common import catalog
+
+        table = self.table()
+        before = json.loads(json.dumps(table))
+        self.assertIsNone(
+            catalog.overlay_catalog(
+                table, Path("/nonexistent/model_catalog.json"), missing_is_fatal=False
+            )
+        )
+        self.assertEqual(table, before)
+
+    def test_a_fatal_missing_catalog_raises_the_shared_error(self):
+        from agent_common import catalog
+
+        with self.assertRaises(model_runtime.ConfigError):
+            catalog.overlay_catalog(
+                self.table(), Path("/nonexistent/model_catalog.json"),
+                missing_is_fatal=True,
+            )
+
+    def test_a_table_entry_without_an_id_is_the_callers_error(self):
+        from agent_common import catalog
+
+        with self.assertRaises(model_runtime.ConfigError) as caught:
+            catalog.overlay_catalog(
+                {"broken": {"context_window": 1}}, self.real_catalog(),
+                missing_is_fatal=True,
+            )
+        self.assertIn("model table entry", str(caught.exception))
+
+    def test_a_malformed_document_raises_the_shared_error(self):
+        from agent_common import catalog
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model_catalog.json"
+            path.write_text(json.dumps({"schema_version": 2, "models": []}))
+            with self.assertRaises(model_runtime.ConfigError):
+                catalog.overlay_catalog(self.table(), path, missing_is_fatal=True)

@@ -51,9 +51,10 @@ else:  # imported as a bare file, outside the package: load the sibling by path
     _spec.loader.exec_module(_redaction)
 
 
-# The endpoint helpers are imported after the redaction bootstrap above because
-# ``endpoint`` itself imports ``redaction`` (a bare-file load of this module has
-# to bind the sibling before it can bind theirs).
+# The catalog overlay and the endpoint helpers are imported after the redaction
+# bootstrap above: both import ``redaction`` themselves, which a bare-file load of
+# this module has to bind first.
+from . import catalog  # noqa: E402
 from .endpoint import (  # noqa: E402
     _BEARER_TOKEN_RE,
     _DIAGNOSTIC_CONTROL_RE,
@@ -307,18 +308,6 @@ AGENT_MODELS: Dict[str, Dict[str, Any]] = {
 #: matrix stay in ``AGENT_MODELS``.
 _MODEL_CATALOG_PATH = Path(__file__).with_name("model_catalog.json")
 
-#: Facts owned by the shared catalog.  Every reload drops them before applying
-#: the new document, so a value the new catalog no longer supplies cannot
-#: survive as a stale overlay.
-_CATALOG_OWNED_MODEL_KEYS = (
-    "context_window",
-    "max_tokens",
-    "chat_max_tokens",
-    "default_reasoning_level",
-    "dsh_provider",
-    "base_url",
-    "api_key_env",
-)
 
 #: Credentials split out of a catalog-provided base URL.  The public
 #: ``AGENT_MODELS`` table and the exported ``QWEN_*``/``DOTS_*`` constants
@@ -387,240 +376,25 @@ def _secret_query_key(name: str) -> bool:
 
 
 
-#: Levels a catalog may name as a model's default.  ``off`` is a per-run
-#: override, not a deployment default (``check_model_catalog`` pins the same
-#: vocabulary).  Defined before the import-time catalog load below, which
-#: cannot yet use ``REASONING_EFFORT_LEVELS`` declared later in the module.
-_CATALOG_DEFAULT_LEVELS = frozenset(
-    # "none"/"off" are levels a deployment may serve: a model that reasons
-    # until the completion budget runs out must be able to declare "off".
-    {"none", "off", "minimal", "low", "medium", "high", "xhigh", "max"}
-)
 
 
 
 
-def _apply_model_catalog(models: Dict[str, Dict[str, Any]]) -> None:
-    """Overwrite each model's facts from the shared catalog, atomically.
-
-    Nothing is written until every model has been validated, so a later invalid
-    entry cannot leave an earlier model half-updated.
-    """
-    global _CATALOG_BASE_SECRETS
-    try:
-        with _MODEL_CATALOG_PATH.open(encoding="utf-8") as handle:
-            document = json.load(handle)
-        if not isinstance(document, dict):
-            # ``document.get`` on a list/string/null raised a raw AttributeError,
-            # which is not in the malformed-catalog tuple below and escaped the
-            # documented ConfigError contract.
-            raise ConfigError(
-                "the shared model catalog %s must be a JSON object, not %s"
-                % (_MODEL_CATALOG_PATH, type(document).__name__)
-            )
-        # The checker rejects an unsupported schema_version, but the runtime
-        # used to ignore it: a future document could load with silently
-        # different semantics while check_model_catalog passed on another
-        # file.  Require the same exact integer contract here.
-        if type(document.get("schema_version")) is not int or document.get(
-            "schema_version"
-        ) != 1:
-            raise ConfigError(
-                "unsupported schema_version %r in %s"
-                % (document.get("schema_version"), _MODEL_CATALOG_PATH)
-            )
-        by_id: Dict[str, Dict[str, Any]] = {}
-        base_secrets: Dict[str, str] = {}
-        for entry in document["models"]:
-            model_id = entry["id"]
-            if model_id in by_id:
-                # check_model_catalog rejects duplicates, but the runtime used
-                # to keep whichever entry came last.
-                raise ConfigError(
-                    "duplicate model id %r in %s"
-                    % (model_id, _MODEL_CATALOG_PATH)
-                )
-            by_id[model_id] = entry
-        pending: Dict[str, Dict[str, Any]] = {}
-        stale: Dict[str, Tuple[str, ...]] = {}
-        for name, entry in models.items():
-            facts = by_id.get(entry["id"])
-            if facts is None:
-                raise ConfigError(
-                    "model %r (%s) is missing from %s"
-                    % (name, entry["id"], _MODEL_CATALOG_PATH)
-                )
-            # ``int(...)`` used to accept 32768.9 and "150000", silently
-            # changing the cap while check_model_catalog rejected the same
-            # document.  Require the exact JSON integer type both places accept.
-            for capacity in ("context_window", "max_tokens"):
-                if type(facts[capacity]) is not int:
-                    raise ConfigError(
-                        "model %r: %s %r must be an integer in %s"
-                        % (
-                            name,
-                            capacity,
-                            facts[capacity],
-                            _MODEL_CATALOG_PATH,
-                        )
-                    )
-            context_window = facts["context_window"]
-            max_tokens = facts["max_tokens"]
-            if max_tokens <= 0 or context_window <= max_tokens:
-                raise ConfigError(
-                    "model %r: max_tokens %d must be positive and below "
-                    "context_window %d in %s"
-                    % (name, max_tokens, context_window, _MODEL_CATALOG_PATH)
-                )
-            update: Dict[str, Any] = {
-                "context_window": context_window,
-                "max_tokens": max_tokens,
-            }
-            chat_max_tokens = facts.get("chat_max_tokens")
-            if chat_max_tokens is not None:
-                if type(chat_max_tokens) is not int:
-                    raise ConfigError(
-                        "model %r: chat_max_tokens %r must be an integer in %s"
-                        % (
-                            name,
-                            chat_max_tokens,
-                            _MODEL_CATALOG_PATH,
-                        )
-                    )
-                if (
-                    chat_max_tokens <= 0
-                    or chat_max_tokens < max_tokens
-                    or chat_max_tokens >= context_window
-                ):
-                    raise ConfigError(
-                        "model %r: chat_max_tokens %d must be positive, at "
-                        "least max_tokens %d and below context_window %d in %s"
-                        % (
-                            name,
-                            chat_max_tokens,
-                            max_tokens,
-                            context_window,
-                            _MODEL_CATALOG_PATH,
-                        )
-                    )
-                update["chat_max_tokens"] = chat_max_tokens
-            default_level = facts.get("default_reasoning_level")
-            # Only a missing/None field is absent.  A present but falsy value
-            # (``[]``, ``0``, ``False``, ``{}``) was silently dropped here while
-            # check_model_catalog rejected it, leaving the model on a hard-coded
-            # fallback instead of failing the atomic reload.
-            if default_level is not None:
-                if (
-                    not isinstance(default_level, str)
-                    or default_level not in _CATALOG_DEFAULT_LEVELS
-                ):
-                    raise ConfigError(
-                        "model %r: default_reasoning_level %r is not one of %s "
-                        "in %s"
-                        % (
-                            name,
-                            default_level,
-                            ", ".join(sorted(_CATALOG_DEFAULT_LEVELS)),
-                            _MODEL_CATALOG_PATH,
-                        )
-                    )
-                update["default_reasoning_level"] = default_level
-            # The catalog is also the one source for the provider route: the
-            # runtime used to keep separate QWEN_/DOTS_ base-URL and key-env
-            # literals that a catalog edit could not reach.
-            # Only a missing/None field is absent.  A present but falsy value
-            # (``[]``, ``0``, ``""``) was silently dropped by a truthiness
-            # guard, leaving the model on a hard-coded fallback provider.
-            if "provider" in facts and facts["provider"] is not None:
-                provider = facts["provider"]
-                # A list/dict provider used to become its repr and reach the
-                # generated patch as a bogus provider id.  The catalog is the
-                # routing source of truth, so reject it on reload.
-                if not isinstance(provider, str) or not provider.strip():
-                    raise ConfigError(
-                        "model %r: provider %r must be a non-empty string in %s"
-                        % (name, provider, _MODEL_CATALOG_PATH)
-                    )
-                update["dsh_provider"] = provider
-            if "base_url" in facts and facts["base_url"] is not None:
-                # Only absent/None means absent.  A present falsy value
-                # (``[]``, ``0``, ``False``, ``""``) was dropped by the old
-                # truthiness guard, so the import kept the built-in localhost
-                # fallback instead of rejecting the malformed catalog.
-                raw_base = facts["base_url"]
-                if not isinstance(raw_base, str) or not raw_base.strip():
-                    raise ConfigError(
-                        "model %r: base_url %r must be a non-empty string in %s"
-                        % (name, raw_base, _MODEL_CATALOG_PATH)
-                    )
-                # The catalog is a shared, agent-readable artifact.  Keep the
-                # public table and the exported constants credential-free and
-                # carry the live secret separately.
-                safe_base, base_secret = split_endpoint_credentials(raw_base)
-                try:
-                    # Validate the URL shape at load time; the DSH route fails
-                    # on a bad base only when a run is configured, while the
-                    # Claude route silently exported it to the child.
-                    problem = _stored_endpoint_problem(safe_base)
-                    if problem:
-                        raise ConfigError(problem)
-                except ConfigError as exc:
-                    raise ConfigError(
-                        "model %r: base_url in %s is not a usable endpoint: %s"
-                        % (name, _MODEL_CATALOG_PATH, exc)
-                    ) from None
-                update["base_url"] = safe_base
-                if base_secret:
-                    base_secrets[name] = base_secret
-            if "api_key_env" in facts and facts["api_key_env"] is not None:
-                key_env = facts["api_key_env"]
-                # 123 used to become the environment variable name "123";
-                # a non-string key env cannot name a usable credential source.
-                if not isinstance(key_env, str) or not key_env.strip():
-                    raise ConfigError(
-                        "model %r: api_key_env %r must be a non-empty string in %s"
-                        % (name, key_env, _MODEL_CATALOG_PATH)
-                    )
-                update["api_key_env"] = key_env
-            pending[name] = update
-            # A field the previous catalog supplied must disappear when the new
-            # catalog omits it; an overlay would otherwise leave it stale and
-            # _refresh_catalog_constants would re-export the old value.
-            stale[name] = tuple(
-                key for key in _CATALOG_OWNED_MODEL_KEYS if key not in update
-            )
-        for name, update in pending.items():
-            for key in stale[name]:
-                models[name].pop(key, None)
-            models[name].update(update)
-        _CATALOG_BASE_SECRETS = dict(base_secrets)
-    except FileNotFoundError as exc:
-        # A checkout refreshed from upstream may not carry the catalog yet (the
-        # adapter fallbacks below already document that case). Keep the table's
-        # documented default capacities instead of failing the import, so setup
-        # can still report a genuinely missing asset rather than dying in a
-        # raw traceback before its own manifest check runs.
-        if MISSING_CATALOG_IS_FATAL:
-            raise ConfigError(
-                "cannot read the shared model catalog %s: %s (copy it beside "
-                "model_runtime.py)" % (_MODEL_CATALOG_PATH, exc)
-            ) from exc
-        return
-    except OSError as exc:
-        raise ConfigError(
-            "cannot read the shared model catalog %s: %s (copy it beside "
-            "model_runtime.py)" % (_MODEL_CATALOG_PATH, exc)
-        ) from exc
-    except (ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
-        raise ConfigError(
-            "the shared model catalog %s is malformed: %s"
-            % (_MODEL_CATALOG_PATH, exc)
-        ) from exc
 
 
 #: ``context_window``/``max_tokens``/``chat_max_tokens`` in the table above are
 #: placeholders: the catalog overlay replaces them at import, so edit the
 #: catalog, not those numbers.
+def _apply_model_catalog(models: Dict[str, Dict[str, Any]]) -> None:
+    """Overlay the shared catalog onto ``models`` under the current policy."""
+    global _CATALOG_BASE_SECRETS
+    secrets = catalog.overlay_catalog(
+        models, _MODEL_CATALOG_PATH, missing_is_fatal=MISSING_CATALOG_IS_FATAL
+    )
+    if secrets is not None:
+        _CATALOG_BASE_SECRETS = secrets
+
+
 _apply_model_catalog(AGENT_MODELS)
 
 
