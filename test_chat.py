@@ -211,3 +211,46 @@ class MalformedChoiceTests(unittest.TestCase):
 
     def test_a_non_object_choice_is_unfinished(self):
         self.assertEqual(classify_answer("nonsense", 10).kind, ANSWER_UNFINISHED)
+
+
+class HostileFinishReasonTests(unittest.TestCase):
+    """A provider's terminal state is remote data, never a hashable guarantee.
+
+    An unhashable ``finish_reason`` (a list or a dict) raised TypeError from the
+    allowlist membership test -- the same class as the ``message`` crash, in the
+    sibling field.  Anything that is not None or a string is "did not finish
+    normally": the shared ``finish_reason_error`` wording, classified as
+    unfinished.
+    """
+
+    def test_an_unhashable_finish_reason_is_unfinished(self):
+        for reason in ([], {}, ["length"], {"kind": "error"}):
+            problem = classify_answer(
+                {"finish_reason": reason, "message": {"content": "x"}}, 100
+            )
+            self.assertEqual(problem.kind, ANSWER_UNFINISHED, reason)
+            self.assertIn("did not finish normally", problem.message)
+
+    def test_a_non_string_finish_reason_is_unfinished(self):
+        for reason in (1, True, 3.5):
+            self.assertEqual(
+                classify_answer(
+                    {"finish_reason": reason, "message": {"content": "x"}}, 100
+                ).kind,
+                ANSWER_UNFINISHED,
+                reason,
+            )
+
+    def test_the_documented_reasons_still_classify(self):
+        self.assertEqual(
+            classify_answer(
+                {"finish_reason": "stop", "message": {"content": "x"}}, 100
+            ).kind,
+            ANSWER_OK,
+        )
+        self.assertEqual(
+            classify_answer(
+                {"finish_reason": "length", "message": {"content": "x"}}, 100
+            ).kind,
+            ANSWER_TRUNCATED,
+        )

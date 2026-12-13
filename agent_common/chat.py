@@ -305,10 +305,15 @@ def classify_answer(
         # is remote input -- it must produce a verdict, not a crash.
         message = {}
     finish_reason = choice.get("finish_reason")
+    # A non-string reason is remote garbage; membership in the accepted
+    # frozenset would raise TypeError for an unhashable one (a list or dict),
+    # and `finish_reason_error` already reports it as "did not finish
+    # normally".  Only None and str are safe to test against the allowlist.
+    known_reason = finish_reason is None or isinstance(finish_reason, str)
     content = message_text(message.get("content"))
     reasoning = reasoning_text(message)
     has_answer = bool(content.strip())
-    if finish_reason in ACCEPTED_FINISH_REASONS:
+    if known_reason and finish_reason in ACCEPTED_FINISH_REASONS:
         if has_answer:
             return AnswerProblem(ANSWER_OK, "")
         return AnswerProblem(
