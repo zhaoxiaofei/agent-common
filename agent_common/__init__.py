@@ -161,8 +161,13 @@ def source_commit() -> str:
     is cached: a run record asks once and the answer does not change mid-run.
 
     Example:
-        A frozen root written by the packaging step carries a ``COMMIT`` file, so
-        ``source_commit()`` returns that 40-character id without running git.
+        In a checkout, ``source_commit()`` asks git which commit this package's
+        own work tree is at; in a bare frozen copy it returns ``"unknown"``.
+        That is deliberate: the *root* names its runtime (setup records
+        ``describe()`` in the root's ``state.json``), and the enclosing
+        repository's history names the pin, so the copy does not need to carry
+        its own commit file -- and writing one into the frozen tree would change
+        the bundle digest the manifest covers.
 
     Counterexample:
         Do not treat ``"unknown"`` as "no commit exists"; it means this copy cannot
