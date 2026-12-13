@@ -91,7 +91,13 @@ _CODE_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$")
 #: written to a journal in another.  Generation counters (``max_tokens``,
 #: ``prompt_tokens``, ...) are *not* credentials and stay readable: their
 #: compact spelling is absent from the vocabulary and they match no suffix.
-_CREDENTIAL_KEY_NAMES = _redaction.CREDENTIAL_KEY_NAMES
+#: Names that are a credential in a URL but a COUNTER in a record: a payload
+#: field ``{"tokens": 5}`` is usage, not a secret, and masking it made recovery
+#: records unreadable.  The URL paths keep the full vocabulary (0.9.0 dropped
+#: ``tokens`` everywhere, which stopped ``?tokens=SECRET`` being split out of an
+#: endpoint -- the drift this module set out to remove, in the other direction).
+_RECORD_COUNTER_NAMES = frozenset({"tokens"})
+_CREDENTIAL_KEY_NAMES = frozenset(_redaction.CREDENTIAL_KEY_NAMES) - _RECORD_COUNTER_NAMES
 _CREDENTIAL_KEY_SUFFIXES = _redaction.CREDENTIAL_KEY_SUFFIXES
 
 

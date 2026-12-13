@@ -40,27 +40,35 @@ class OneVocabularyTests(unittest.TestCase):
         )
 
     def test_all_three_modules_share_the_vocabulary(self):
+        """URL paths take the whole vocabulary; records exclude one counter.
+
+        `tokens` is a credential name in a URL (`?tokens=SECRET`) and a usage
+        counter in a record (`{"tokens": 5}`).  The difference is explicit here
+        so a future "sync the sets" change cannot silently re-open either side.
+        """
+        shared = frozenset(redaction.CREDENTIAL_KEY_NAMES)
+        self.assertEqual(set(model_runtime._CREDENTIAL_KEY_NAMES), set(shared))
+        self.assertEqual(set(llm_retry._CREDENTIAL_QUERY_NAMES), set(shared))
         self.assertEqual(
-            model_runtime._CREDENTIAL_KEY_NAMES, redaction.CREDENTIAL_KEY_NAMES
-        )
-        self.assertEqual(
-            recovery._CREDENTIAL_KEY_NAMES, redaction.CREDENTIAL_KEY_NAMES
-        )
-        self.assertEqual(
-            llm_retry._CREDENTIAL_QUERY_NAMES, redaction.CREDENTIAL_KEY_NAMES
+            set(recovery._CREDENTIAL_KEY_NAMES), set(shared) - {"tokens"}
         )
 
     def test_no_module_carries_its_own_frozenset(self):
-        """A literal ``= frozenset(`` beside a credential name is a fork."""
+        """A literal ``= frozenset({...})`` beside credential names is a fork.
+
+        A *derived* frozenset is legitimate: recovery subtracts its documented
+        record-counter exception from the shared vocabulary, and the assertion
+        must not confuse that with a hand-copied list.
+        """
         for name in ("model_runtime.py", "recovery.py", "llm_retry.py"):
             text = (PACKAGE / name).read_text(encoding="utf-8")
             self.assertNotIn(
-                "_CREDENTIAL_KEY_NAMES = frozenset(",
+                "_CREDENTIAL_KEY_NAMES = frozenset({",
                 text,
                 "%s re-defines the credential vocabulary" % name,
             )
             self.assertNotIn(
-                "_CREDENTIAL_QUERY_NAMES = frozenset(",
+                "_CREDENTIAL_QUERY_NAMES = frozenset({",
                 text,
                 "%s re-defines the credential vocabulary" % name,
             )
@@ -86,11 +94,29 @@ class SharedPredicateTests(unittest.TestCase):
             self.assertTrue(llm_retry._credential_query_key(name), name)
 
     def test_generation_counters_are_not_credentials(self):
-        """``max_tokens``/``prompt_tokens``/``tokens`` are counters, not secrets."""
-        for name in ("max_tokens", "prompt_tokens", "completion_tokens", "tokens"):
+        """``max_tokens``/``prompt_tokens``/``completion_tokens`` are counters."""
+        for name in ("max_tokens", "prompt_tokens", "completion_tokens"):
             self.assertFalse(model_runtime._credential_key(name), name)
             self.assertFalse(recovery._credential_key(name), name)
             self.assertFalse(llm_retry._credential_query_key(name), name)
+
+    def test_tokens_is_a_url_credential_and_a_record_counter(self):
+        # The URL paths must split it out (0.9.0-0.9.6 dropped it everywhere);
+        # the record path must keep `{"tokens": 5}` readable.
+        self.assertTrue(model_runtime._credential_key("tokens"))
+        self.assertTrue(llm_retry._credential_query_key("tokens"))
+        self.assertFalse(recovery._credential_key("tokens"))
+
+    def test_a_tokens_query_credential_is_split_out_of_the_url(self):
+        safe, secret = model_runtime.split_endpoint_credentials(
+            "https://h/v1?tokens=SECRET"
+        )
+        self.assertEqual(safe, "https://h/v1")
+        self.assertEqual(secret, "SECRET")
+        self.assertEqual(
+            model_runtime.endpoint_credentials("https://h/v1?tokens=SECRET"),
+            "query parameter 'tokens'",
+        )
 
 
 class ExtensionPointTests(unittest.TestCase):

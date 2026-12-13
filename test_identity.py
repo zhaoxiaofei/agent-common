@@ -115,3 +115,28 @@ class SharedErrorTaxonomyTests(unittest.TestCase):
 
         with self.assertRaises(model_runtime.ConfigError):
             model_runtime.resolve_agent_selection(model="no-such-model")
+
+
+class CommitFileTests(unittest.TestCase):
+    """A COMMIT file is provenance only when it holds a commit id."""
+
+    def test_a_whitespace_only_commit_file_is_unknown(self):
+        scratch = REPO / ".tmp"
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(scratch)) as directory:
+            package = Path(directory) / "agent_common"
+            package.mkdir()
+            for name in ("__init__.py", "VERSION"):
+                shutil.copy2(PACKAGE / name, package / name)
+            (package / "COMMIT").write_text("  \n", encoding="utf-8")
+            code = (
+                "import sys, json; sys.path.insert(0, %r); import agent_common; "
+                "print(json.dumps(agent_common.describe()))" % (directory,)
+            )
+            completed = subprocess.run(
+                [sys.executable, "-c", code], capture_output=True, text=True,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+        record = json.loads(completed.stdout)
+        self.assertEqual(record["commit"], "unknown")
+        self.assertEqual(record["source"], "unknown")
