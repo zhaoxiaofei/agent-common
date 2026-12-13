@@ -11,9 +11,13 @@
 
 PYTHON ?= python3
 
-# Keep the suite's scratch directory inside the checkout: a read-only or tiny
-# /tmp is not a reason for a test to fail, and the directory is git-ignored.
-export TMPDIR := $(CURDIR)/.tmp
+# A writable scratch directory for the suite.  /tmp is preferred: a scratch root
+# *inside* the checkout makes every ``git -C <tmpdir>`` probe in the tests walk
+# up to THIS repository, so a temp checkout looked like a versioned one (a stub
+# paper-refine reported this repo's tag through git describe).  Fall back to
+# ``.tmp/`` only when mktemp cannot work, which is the read-only-sandbox case.
+TEST_TMPDIR ?= $(shell TMPDIR=/tmp mktemp -d 2>/dev/null)
+export TMPDIR := $(if $(TEST_TMPDIR),$(TEST_TMPDIR),$(CURDIR)/.tmp)
 
 .PHONY: check checks test check-copies sync-check version clean
 
