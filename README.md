@@ -10,9 +10,12 @@ It owns the files the checkouts used to copy into themselves:
 agent_common/                 the import package (underscores)
   __init__.py                 identity: __version__, source_commit(), describe()
   VERSION                     the one released version string
+  errors.py                   the shared ConfigError and its rebindable helper
   redaction.py                the one credential vocabulary and key predicate
   credential_names.json       that vocabulary, as data
-  model_runtime.py            shared model/harness/provider runtime
+  endpoint.py                 endpoint URLs: credential splitting, record redaction
+  catalog.py                  model_catalog.json validation and the table overlay
+  model_runtime.py            selection, providers and the harness patchers
   model_catalog.json          canonical model-capacity catalog
   llm_policy.json             canonical per-LLM-call retry / dual-key policy
   llm_retry.py                retry schedule, DSH overlay and loopback proxy
@@ -180,6 +183,17 @@ guaranteed by the pinned gitlink; it is not a property a script needs to hash.
 
 ## Shared logic modules
 
+* `errors.py` — the shared `ConfigError` and `config_error()`, which resolves
+  `model_runtime.ConfigError` at call time so a host that rebinds the class (GDP
+  does) still catches every raise, including one from a sibling module.
+* `endpoint.py` — endpoint URL parsing, credential splitting
+  (`split_endpoint_credentials`), the rejection message
+  (`endpoint_credentials`), the record-safe form (`redact_endpoint_url`) and
+  `endpoint_base`.  Split out of `model_runtime` in 0.9.5; every public name is
+  re-exported there.
+* `catalog.py` — `model_catalog.json` validation and
+  `overlay_catalog(models, path, missing_is_fatal=...)`, which owns no state:
+  the runtime passes its table in.  Split out in 0.9.6.
 * `redaction.py` (with `credential_names.json`) — the one credential
   vocabulary and key predicate.  `model_runtime`, `recovery` and `llm_retry`
   import both; before it existed each carried a hand-mirrored frozenset and the

@@ -105,6 +105,27 @@ class PublicApiDocumentationTests(unittest.TestCase):
                 "README says %s=%s, catalog says %s" % (model, documented[model], level),
             )
 
+
+    def test_the_readme_inventory_names_every_public_module(self):
+        """The file inventory is documentation, so it drifts like documentation.
+
+        README.md lists what the package contains; a module added by a split
+        (``endpoint``, ``catalog``, ``errors``) was missing from it while the
+        API index was updated, and nothing failed.  Both lists are now checked.
+        """
+        readme = (Path(__file__).with_name("README.md")).read_text(encoding="utf-8")
+        # The inventory is the fenced block after the "It owns the files" line:
+        # `agent_common/` also appears INSIDE the block, so searching for it
+        # first lands on the closing fence.
+        start = readme.index("```", readme.index("It owns the files"))
+        block = readme[start:readme.index("```", start + 3)]
+        missing = [
+            module.__name__.rsplit(".", 1)[-1]
+            for module in MODULES
+            if module.__name__.rsplit(".", 1)[-1] not in block
+        ]
+        self.assertEqual(missing, [], "README inventory omits: %r" % missing)
+
     def test_api_md_typical_flow_records_the_selection_with_to_record(self):
         # ``effective_agent_model`` takes an argv sequence, not an
         # AgentSelection; the documented flow must not raise TypeError.
