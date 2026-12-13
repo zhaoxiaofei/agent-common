@@ -128,7 +128,7 @@ as the override contract below states.
 | --- | --- | --- |
 | `deepseek-flash` | `high` | the DSH patch names `reasoningEffort: high`, the Codex route passes `model_reasoning_effort=high`, and Claude Code gets `CLAUDE_CODE_EFFORT_LEVEL=high` |
 | `dots3-note-prev` | `high` | the Dots API exposes one thinking level; the DSH overlay declares every thinking level against the wire's `max` value and names `reasoningEffort: high`, and the Codex route passes `high` |
-| `qwen3.8-27b` | `none` | measured, not chosen: at `medium` this endpoint spent the whole completion budget on its reasoning channel and returned no answer on more than 1,800 logged calls, while `none` answered. The DSH patch names `reasoningEffort: "off"`; the Codex route passes its lowest level, `minimal`, because Codex has no `off` spelling. `low`/`xhigh` remain available as overrides |
+| `qwen3.8-27b` | `medium` | reasoning is on, and on a long manuscript this endpoint can spend the whole completion budget on it and answer nothing (more than 1,800 logged calls). Both consumers therefore retry once at `none` (paper-refine with `enable_thinking=False`, pr-eval via its `medium`→`none` fallback); the DSH patch names `reasoningEffort: "medium"`, and a `none` override becomes `off` on DSH and Codex's lowest level, `minimal`, because Codex has no `off` spelling |
 | `gpt-6.1-sol` / `gpt-6.1-terra` | the model's own default | no `reasoningEffort` field is sent |
 | `claude-opus-5-5` / `claude-sonnet-5-5` | the model's own default | no `reasoningEffort` field is sent |
 

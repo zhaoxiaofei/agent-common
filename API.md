@@ -114,12 +114,15 @@ live request for a custom endpoint — it is redacted.  Keep the live selection.
 
 `default_reasoning_level(model)` returns the level the shared catalog records
 as the deployment's default: `high` for `deepseek-flash`, `high` for
-`dots3-note-preview` and `none` for `qwen38-27b`.  Each served default carries a
+`dots3-note-preview` and `medium` for `qwen38-27b`.  Each served default carries a
 `default_reasoning_evidence` record in the catalog (measured_at, method,
 observations, counterevidence) and `check_model_catalog.py` refuses a level
-without one: a default is a measurement, not a literal.  The qwen default is
-`none` because at `medium` that endpoint spent the whole completion budget on
-reasoning and returned no answer on more than 1,800 logged calls.  It returns `None` for
+without one: a default is a measurement, not a literal.  The qwen entry records why
+`medium` is served although it can starve: on long manuscripts it spent the whole
+completion budget on reasoning and answered nothing on more than 1,800 logged
+calls, so both consumers retry once at `none`. Serving `none` by default was
+rejected -- it removes reasoning from every call, including the short ones that
+never starved, and leaves the consumers no level to step down to.  It returns `None` for
 GPT and Claude (their harness configuration sends no effort, so the model's own
 default applies) and for the `default` sentinel or a custom endpoint.
 

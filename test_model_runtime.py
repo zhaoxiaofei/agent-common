@@ -51,9 +51,9 @@ class DefaultReasoningLevelTests(unittest.TestCase):
     def test_the_catalog_records_the_documented_defaults(self):
         self.assertEqual(model_runtime.DEEPSEEK_DEFAULT_EFFORT, "high")
         self.assertEqual(model_runtime.DOTS_DEFAULT_EFFORT, "high")
-        # none, not medium: at medium this endpoint spent the whole completion
-        # budget on reasoning and returned no answer (see the catalog evidence).
-        self.assertEqual(model_runtime.QWEN_DEFAULT_EFFORT, "none")
+        # medium: on a long manuscript this endpoint starves the answer, so both
+        # consumers retry once at none -- the default is what a normal call gets.
+        self.assertEqual(model_runtime.QWEN_DEFAULT_EFFORT, "medium")
         self.assertEqual(
             model_runtime.default_reasoning_level("deepseek-flash"), "high"
         )
@@ -61,7 +61,7 @@ class DefaultReasoningLevelTests(unittest.TestCase):
             model_runtime.default_reasoning_level("dots3-note-preview"), "high"
         )
         self.assertEqual(
-            model_runtime.default_reasoning_level("qwen38-27b"), "none"
+            model_runtime.default_reasoning_level("qwen38-27b"), "medium"
         )
 
     def test_the_catalog_facts_are_read_through_one_helper(self):
@@ -106,8 +106,8 @@ class DefaultReasoningLevelTests(unittest.TestCase):
         self.assertIn("              high: max", dots)
         self.assertIn('    reasoningEffort: "high"', dots)
         qwen = model_runtime.dsh_patch_text(self.selection("qwen38-27b"))
-        # "none" normalises to "off", which the generated qwen block declares.
-        self.assertIn('    reasoningEffort: "off"', qwen)
+        self.assertIn('    reasoningEffort: "medium"', qwen)
+        # "off" is declared too, and normalises from a "none" override.
         self.assertIn('"off":', qwen)
 
     def test_the_gpt_and_claude_patches_leave_the_effort_unset(self):
@@ -123,8 +123,7 @@ class DefaultReasoningLevelTests(unittest.TestCase):
         )
         self.assertIn('model_reasoning_effort="high"', dots)
         qwen = model_runtime.codex_provider_args(self.selection("qwen38-27b"))
-        # Codex has no "off" spelling, so the served "none" becomes its lowest.
-        self.assertIn('model_reasoning_effort="minimal"', qwen)
+        self.assertIn('model_reasoning_effort="medium"', qwen)
         self.assertEqual(
             model_runtime.codex_provider_args(self.selection("gpt-sol")),
             [

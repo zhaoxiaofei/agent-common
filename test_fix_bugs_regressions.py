@@ -421,7 +421,7 @@ class ModelPatchRegressionTests(unittest.TestCase):
         self.assertIn("- id: llm-pi-ai", patch)
         self.assertIn("baseURL:", patch)
         self.assertIn("provider: qwen", patch)
-        self.assertIn('reasoningEffort: "off"', patch)
+        self.assertIn('reasoningEffort: "medium"', patch)
 
     def test_default_plus_raw_dots_and_deepseek_use_their_builders(self):
         dots = model_runtime.dsh_patch_text(

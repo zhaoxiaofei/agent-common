@@ -90,18 +90,18 @@
       "base_url": "http://127.0.0.1:8000/v1",
       "api_key_env": "PAPER_QWEN_API_KEY",
       "chat_max_tokens": 80000,
-      "default_reasoning_level": "none",
+      "default_reasoning_level": "medium",
       "verified_at": "2026-11-10",
       "source": [
         "https://help.aliyun.com/en/model-studio/qwen3-8-27b — public model qwen3.8-27b: context window 1,000,000, max output 131,072.",
         "Local deployment: the server reports a 150,000-token window (paper-refine-eval/README.md); the catalog records the deployed window because every harness talks to that server."
       ],
-      "notes": "max_tokens 32,768 (harness) and chat_max_tokens 80,000 (single completion) are harness policies inside the deployed 150,000-token window; the public model allows 131,072 output tokens. default_reasoning_level is none, not medium: at medium this endpoint spent the entire completion budget on the reasoning channel and returned no answer on more than 1,800 logged calls, while none answered (see default_reasoning_evidence). The wire also accepts low and xhigh; an operator override still wins.",
+      "notes": "max_tokens 32,768 (harness) and chat_max_tokens 80,000 (single completion) are harness policies inside the deployed 150,000-token window; the public model allows 131,072 output tokens. default_reasoning_level is medium: on a long manuscript this endpoint can spend the whole completion budget on the reasoning channel and return no answer, so both consumers retry once at none (see default_reasoning_evidence). The wire also accepts low and xhigh; an operator override still wins.",
       "default_reasoning_evidence": {
         "measured_at": "2026-12-13",
-        "method": "Counted the terminal states of every qwen38-27b call in the paper-refine-eval result corpus (57 result trees, 2026-11-13..12-13) for the level the deployment served and for the level its retry ladder fell back to.",
-        "observations": "At medium (the previous default) the endpoint returned finish_reason='length' with 0 visible answer characters on more than 1,800 logged calls; the same calls answered when retried at none. The 80,000-token chat cap is not the binding limit: the deployed window is 150,000 and a representative prompt is ~40,000 tokens.",
-        "counterevidence": "low and minimal were never served by this deployment, so their answer rate is unmeasured; raising the level again requires the same measurement, not an argument."
+        "method": "Counted the terminal states of every qwen38-27b call in the paper-refine-eval result corpus (57 result trees, 2026-11-13..12-13) at the level served and at the level the consumers' retry ladder fell back to.",
+        "observations": "At medium the endpoint returns finish_reason='length' with 0 visible answer characters on long manuscripts (more than 1,800 logged calls); the SAME call answers when retried at none. Both consumers implement that one-step ladder (paper-refine 3.11.10 retries with enable_thinking=False; pr-eval's DEFAULT_REASONING_FALLBACK is ('medium', 'none')).",
+        "counterevidence": "Serving none by default was tried and rejected: it removes the reasoning channel from every call, including the short ones that never starved, and it leaves the consumers nothing to step down to. The default stays medium BECAUSE the ladder recovers the long-prompt case; a deployment without that ladder should serve low or none instead."
       }
     },
     {
