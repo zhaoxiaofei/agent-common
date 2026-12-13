@@ -646,7 +646,11 @@ class CheckerRegressionTests(_CheckerCase):
         (copy / "llm_policy.json").write_text("{}", encoding="utf-8")
         (copy / "llm_retry.py").write_text("", encoding="utf-8")
         output = io.StringIO()
+        # Copy comparison is a release-time operation now (--copies): without
+        # the flag this test would prove nothing about an unreadable copy.
         with mock.patch.object(
+            sys, "argv", ["check_llm_policy.py", "--copies"]
+        ), mock.patch.object(
             check_llm_policy, "ROOT", root
         ), mock.patch.object(
             check_llm_policy, "CANONICAL_DIR", canonical

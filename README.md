@@ -167,11 +167,19 @@ guaranteed by the pinned gitlink; it is not a property a script needs to hash.
 
 ## Shared logic modules
 
+* `redaction.py` (with `credential_names.json`) — the one credential
+  vocabulary and key predicate.  `model_runtime`, `recovery` and `llm_retry`
+  import both; before it existed each carried a hand-mirrored frozenset and the
+  three had drifted.
 * `dsh_events.py` — one definition of the two `dsh --json` turn-end shapes,
-  the success allowlist and turn-end error extraction.  GDP's runner and the
-  paper-refine adapters both use it.
-* `chat.py` — prompt-token estimation, completion budgeting and
-  `finish_reason`/message validation.  The paper-refine adapters and
+  the success allowlist, turn-end error extraction and a classified
+  `AgentFailure` (transport/rate_limit/timeout/auth/context_window/capacity)
+  with a retryable flag, the extracted HTTP status and a redacted message.
+  GDP's runner and the paper-refine adapters both use it.
+* `chat.py` — prompt-token estimation, completion budgeting,
+  `finish_reason`/message validation, and the typed answer outcome
+  (`reasoning_starved` vs `truncated`) with the effort ladder a starved answer
+  is retried on.  The paper-refine adapters and
   paper-refine-eval's `pr_eval.llm` both use it.
 * `agent_cli.py` — `build_dsh_argv` for a one-shot headless run.  GDP's runner
   and the paper-refine adapters both use it.
