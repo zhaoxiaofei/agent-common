@@ -1539,7 +1539,7 @@ class CatalogOverlayTests(unittest.TestCase):
     """
 
     def real_catalog(self):
-        return Path(__file__).resolve().parent / "agent_common" / "model_catalog.json"
+        return Path(__file__).resolve().parents[1] / "agent_common" / "model_catalog.json"
 
     def table(self):
         """The runtime's table shape: one entry per catalog id, with its facts."""

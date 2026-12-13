@@ -61,7 +61,7 @@ class PublicApiDocumentationTests(unittest.TestCase):
 
     def test_every_public_module_is_named_in_api_md(self):
         """A new public module must not be undiscoverable in the API index."""
-        text = (Path(__file__).with_name("API.md")).read_text(encoding="utf-8")
+        text = ((Path(__file__).resolve().parents[1] / "API.md")).read_text(encoding="utf-8")
         missing = [
             module.__name__.rsplit(".", 1)[-1]
             for module in MODULES
@@ -79,9 +79,9 @@ class PublicApiDocumentationTests(unittest.TestCase):
         """
         import json
 
-        readme = (Path(__file__).with_name("README.md")).read_text(encoding="utf-8")
+        readme = ((Path(__file__).resolve().parents[1] / "README.md")).read_text(encoding="utf-8")
         catalog = json.loads(
-            (Path(__file__).with_name("agent_common") / "model_catalog.json").read_text(
+            ((Path(__file__).resolve().parents[1] / "agent_common") / "model_catalog.json").read_text(
                 encoding="utf-8"
             )
         )
@@ -113,7 +113,7 @@ class PublicApiDocumentationTests(unittest.TestCase):
         (``endpoint``, ``catalog``, ``errors``) was missing from it while the
         API index was updated, and nothing failed.  Both lists are now checked.
         """
-        readme = (Path(__file__).with_name("README.md")).read_text(encoding="utf-8")
+        readme = ((Path(__file__).resolve().parents[1] / "README.md")).read_text(encoding="utf-8")
         # The inventory is the fenced block after the "It owns the files" line:
         # `agent_common/` also appears INSIDE the block, so searching for it
         # first lands on the closing fence.
@@ -129,7 +129,7 @@ class PublicApiDocumentationTests(unittest.TestCase):
     def test_api_md_typical_flow_records_the_selection_with_to_record(self):
         # ``effective_agent_model`` takes an argv sequence, not an
         # AgentSelection; the documented flow must not raise TypeError.
-        text = (Path(__file__).with_name("API.md")).read_text(encoding="utf-8")
+        text = ((Path(__file__).resolve().parents[1] / "API.md")).read_text(encoding="utf-8")
         self.assertNotIn("effective_agent_model(selection)", text)
         self.assertIn("selection.to_record()", text)
         selection = model_runtime.resolve_agent_selection(

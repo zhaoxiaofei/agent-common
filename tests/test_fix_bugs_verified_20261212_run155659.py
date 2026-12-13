@@ -56,7 +56,7 @@ class RunDirectoryCollectionTests(unittest.TestCase):
     def test_pytest_ignores_an_explicitly_named_run_directory(self):
         if importlib.util.find_spec("pytest") is None:
             self.skipTest("pytest is not installed")
-        root = Path(__file__).resolve().parent
+        root = Path(__file__).resolve().parents[1]
         # ``debug_runs/`` is git-ignored: a clean checkout has none, and passing
         # the literal path makes pytest exit 4 ("file or directory not found"),
         # which is neither 0 nor 5.  The copy-collection hazard this proves only
@@ -384,7 +384,7 @@ class PublicModuleDocsTests(unittest.TestCase):
     """F31: the public testperf module is in the README and API index."""
 
     def test_docs_name_testperf(self):
-        root = Path(__file__).resolve().parent
+        root = Path(__file__).resolve().parents[1]
         self.assertIn("testperf", (root / "README.md").read_text(encoding="utf-8"))
         self.assertIn("testperf", (root / "API.md").read_text(encoding="utf-8"))
 

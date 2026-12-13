@@ -21,7 +21,7 @@ import check_llm_policy
 import check_model_catalog
 from agent_common import llm_retry, model_runtime, recovery
 
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _record(**overrides):

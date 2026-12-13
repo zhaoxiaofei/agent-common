@@ -932,7 +932,7 @@ class CheckerTests(unittest.TestCase):
 class DocumentationTests(unittest.TestCase):
     """F58/F59: the public documentation states the real contracts."""
 
-    ROOT = Path(__file__).resolve().parent
+    ROOT = Path(__file__).resolve().parents[1]
 
     def test_the_docs_qualify_the_example_contract(self):
         readme = (self.ROOT / "README.md").read_text(encoding="utf-8")

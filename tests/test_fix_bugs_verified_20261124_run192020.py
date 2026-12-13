@@ -22,7 +22,7 @@ from unittest import mock
 import check_llm_policy
 from agent_common import llm_retry, model_runtime
 
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class TempCatalogMixin:

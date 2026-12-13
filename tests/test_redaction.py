@@ -17,7 +17,7 @@ from pathlib import Path
 
 from agent_common import llm_retry, model_runtime, recovery, redaction
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[1]
 PACKAGE = HERE / "agent_common"
 
 

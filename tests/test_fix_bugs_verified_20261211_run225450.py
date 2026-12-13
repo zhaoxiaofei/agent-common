@@ -21,7 +21,7 @@ from unittest import mock
 import check_llm_policy
 from agent_common import llm_retry, model_runtime, pausetime, recovery
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
 
 

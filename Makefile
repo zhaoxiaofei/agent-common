@@ -24,13 +24,13 @@ export TMPDIR := $(if $(TEST_TMPDIR),$(TEST_TMPDIR),$(CURDIR)/.tmp)
 check: checks test version
 
 checks:
-	@$(PYTHON) -m compileall -q agent_common
+	@$(PYTHON) -m compileall -q agent_common tests
 	@$(PYTHON) check_model_catalog.py
 	@$(PYTHON) check_llm_policy.py
 
 test:
 	@mkdir -p $(TMPDIR)
-	@$(PYTHON) -m unittest discover -s . -p 'test_*.py'
+	@$(PYTHON) -m unittest discover -s tests -t . -p 'test_*.py'
 
 version:
 	@$(PYTHON) -m agent_common --version

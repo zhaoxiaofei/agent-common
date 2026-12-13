@@ -28,8 +28,7 @@ agent_common/                 the import package (underscores)
   testperf.py                 shared tmpfs scratch and longest-first duration cache
 Makefile                      make check / make sync-check
 check_*.py                    canonical data checks and the release cross-check
-test_*.py                     the suite (topic modules first; regression modules keep
-                              the run id in their docstring, not in the file name)
+tests/test_*.py               the suite; `make check` discovers it from the repo root
 ```
 
 ## Why the repository is hyphenated and the package is not

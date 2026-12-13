@@ -19,7 +19,7 @@ from pathlib import Path
 
 from agent_common import describe
 
-REPO = Path(__file__).resolve().parent
+REPO = Path(__file__).resolve().parents[1]
 PACKAGE = REPO / "agent_common"
 
 

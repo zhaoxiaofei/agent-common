@@ -21,7 +21,7 @@ from pathlib import Path
 
 from agent_common import chat, llm_retry, model_runtime
 
-REPO = Path(__file__).resolve().parent
+REPO = Path(__file__).resolve().parents[1]
 
 
 @contextlib.contextmanager

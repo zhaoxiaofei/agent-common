@@ -15,7 +15,7 @@ from pathlib import Path
 
 from agent_common import pausetime
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
 
 
