@@ -210,5 +210,30 @@ class PortedStatusTests(unittest.TestCase):
             self.assertIn("Status: **in_progress**", text)  # the live one
 
 
+class JournalAppendRedactionTests(unittest.TestCase):
+    """The public journal append is redacted, not only the controller path (F40)."""
+
+    def test_a_direct_append_cannot_write_a_credential(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = r.RecoveryJournal(Path(directory) / "rec", "r1")
+            journal.start({"command": "x"})
+            self.assertTrue(
+                journal.append(
+                    {
+                        "event_id": "r1-0001",
+                        "sequence": 1,
+                        "message": "api_key=SECRET",
+                        "context": {"api_key": "SECRET"},
+                        "nested": {"token": "SECRET"},
+                    }
+                )
+            )
+            text = (Path(directory) / "rec" / "recovery.jsonl").read_text(
+                encoding="utf-8"
+            )
+        self.assertNotIn("SECRET", text)
+        self.assertIn("<redacted>", text)
+
+
 if __name__ == "__main__":
     unittest.main()

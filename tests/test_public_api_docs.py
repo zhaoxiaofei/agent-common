@@ -119,12 +119,23 @@ class PublicApiDocumentationTests(unittest.TestCase):
         # first lands on the closing fence.
         start = readme.index("```", readme.index("It owns the files"))
         block = readme[start:readme.index("```", start + 3)]
+        # Require the file name, not a bare module name: `proxy` inside the
+        # llm_retry description satisfied the old substring check while proxy.py
+        # was absent from the inventory.
         missing = [
-            module.__name__.rsplit(".", 1)[-1]
+            f"{module.__name__.rsplit('.', 1)[-1]}.py"
             for module in MODULES
-            if module.__name__.rsplit(".", 1)[-1] not in block
+            if f"{module.__name__.rsplit('.', 1)[-1]}.py" not in block
         ]
         self.assertEqual(missing, [], "README inventory omits: %r" % missing)
+
+    def test_api_md_catalog_example_uses_no_private_runtime_name(self):
+        """The compatibility section excludes ``_name``; the recipe must obey it."""
+        text = ((Path(__file__).resolve().parents[1] / "API.md")).read_text(encoding="utf-8")
+        self.assertNotIn("_MODEL_CATALOG_PATH", text)
+        # The example also needs the module it calls; a snippet that imports only
+        # ``catalog`` would raise NameError on ``model_runtime``.
+        self.assertIn("from agent_common import catalog, model_runtime", text)
 
     def test_api_md_typical_flow_records_the_selection_with_to_record(self):
         # ``effective_agent_model`` takes an argv sequence, not an

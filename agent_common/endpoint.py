@@ -197,6 +197,19 @@ _FREE_TEXT_VALUE_RE = re.compile(
     r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;}{]+)"
 )
 
+#: An ``Authorization`` header's value is the whole credential regardless of scheme
+#: (``Digest``, ``Negotiate``, ``AWS4-HMAC-SHA256``, ...).  The one-scalar value rule
+#: above masked only the scheme word and left the token; consume the rest of the line.
+_AUTHORIZATION_VALUE_RE = re.compile(r"[^\n]+")
+
+
+def _authorization_key(key: str) -> bool:
+    """Whether a compacted key names an ``Authorization`` header."""
+    compacted = "".join(
+        character for character in str(key or "").lower() if character.isalnum()
+    )
+    return compacted in ("authorization", "proxyauthorization")
+
 def _redact_free_text_credentials(text: str) -> str:
     """Mask credential assignments in a free-text model id or message.
 
@@ -216,8 +229,11 @@ def _redact_free_text_credentials(text: str) -> str:
             return "".join(pieces)
         pieces.append(rendered[position : match.end()])
         key = match.group("quoted") or match.group("key")
-        if _credential_key(key):
-            value = _FREE_TEXT_VALUE_RE.match(rendered, match.end())
+        if _credential_key(key) or _authorization_key(key):
+            if _authorization_key(key):
+                value = _AUTHORIZATION_VALUE_RE.match(rendered, match.end())
+            else:
+                value = _FREE_TEXT_VALUE_RE.match(rendered, match.end())
             if value is not None:
                 value_text = value.group(0)
                 if (

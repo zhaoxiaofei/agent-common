@@ -420,6 +420,38 @@ class PrepProxyTests(unittest.TestCase):
             model_runtime.stop_prep_proxy(base)
             _stop_server(upstream)
 
+    def test_a_credential_query_in_the_client_request_is_refused(self):
+        class Recorder(BaseHTTPRequestHandler):
+            def log_message(self, *args):  # noqa: A003 - stdlib name
+                return
+
+            def do_GET(self):  # noqa: N802 - stdlib name
+                self.server.path = self.path
+                body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = _start_server(Recorder)
+        upstream.path = None
+        base, error = model_runtime.start_prep_proxy(
+            "http://127.0.0.1:%d/v1" % upstream.server_address[1], {}
+        )
+        self.assertEqual(error, "")
+        try:
+            host, port = _host_port(base)
+            connection = http.client.HTTPConnection(host, port, timeout=5)
+            connection.request("GET", "/v1/chat?api_key=SECRET")
+            response = connection.getresponse()
+            response.read()
+            connection.close()
+            self.assertEqual(response.status, 400)
+            self.assertIsNone(upstream.path)
+        finally:
+            model_runtime.stop_prep_proxy(base)
+            _stop_server(upstream)
+
     def test_upstream_error_headers_are_forwarded(self):
         class RateLimited(BaseHTTPRequestHandler):
             def log_message(self, *args):  # noqa: A003 - stdlib name
@@ -553,6 +585,21 @@ class RedactionTests(unittest.TestCase):
         text = json.dumps(record)
         self.assertNotIn("pw", text)
         self.assertNotIn("SECRET", text)
+
+    def test_an_endpoint_record_redacts_model_name_and_url_path_credentials(self):
+        model_name = model_runtime.effective_agent_model(
+            ["--endpoint", "https://host/v1", "--model-name", "api_key=SECRET"]
+        )
+        self.assertNotIn("SECRET", json.dumps(model_name))
+        path_credential = model_runtime.effective_agent_model(
+            [
+                "--endpoint",
+                "https://host/v1/api_key=SECRET",
+                "--model-name",
+                "m",
+            ]
+        )
+        self.assertNotIn("SECRET", json.dumps(path_credential))
 
     def test_a_raw_endpoint_model_is_redacted_in_the_harness_record(self):
         record = model_runtime.effective_agent_model(
@@ -1625,6 +1672,40 @@ class BareFileImportTests(unittest.TestCase):
         payload = json.loads(completed.stdout.strip())
         self.assertEqual(payload["level"], "medium")
         self.assertEqual(payload["error"], "ConfigError")
+
+
+    def test_a_bare_file_import_shares_the_package_proxy_registry(self):
+        import subprocess
+        import sys
+
+        package_dir = Path(__file__).resolve().parents[1] / "agent_common"
+        code = (
+            "import sys, json\n"
+            "sys.path.insert(0, %r)\n"
+            "import model_runtime as runtime\n"
+            "import agent_common.llm_retry as package_retry\n"
+            "proxy, base = runtime.start_compaction_proxy('http://127.0.0.1:1/v1')\n"
+            "started = proxy is not None\n"
+            "before = len(package_retry._PROXY_REGISTRY)\n"
+            "runtime.stop_retry_proxy()\n"
+            "print(json.dumps({\n"
+            "  'same': runtime._SHARED_PROXY_REGISTRY is package_retry._PROXY_REGISTRY,\n"
+            "  'retry_module': runtime.start_retry_proxy.__module__,\n"
+            "  'started': started,\n"
+            "  'before': before,\n"
+            "  'after': len(package_retry._PROXY_REGISTRY),\n"
+            "}))\n" % str(package_dir)
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        payload = json.loads(completed.stdout.strip())
+        self.assertTrue(payload["same"])
+        self.assertEqual(payload["retry_module"], "agent_common.llm_retry")
+        self.assertTrue(payload["started"])
+        self.assertEqual(payload["before"], 1)
+        self.assertEqual(payload["after"], 0)
 
 
 class CatalogAnnotationTests(unittest.TestCase):

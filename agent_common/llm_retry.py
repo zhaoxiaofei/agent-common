@@ -1059,6 +1059,14 @@ class RetryProxy:
         # Compare only the path component: ``/v1?x=1`` is already under a
         # ``/v1`` prefix even though it does not start with ``/v1/``.
         path_only = requested.split("?", 1)[0]
+        # The configured upstream query is validated in __init__, but the client's
+        # request target was forwarded verbatim: a credential-named client query reached
+        # the provider.  Refuse it here, before the target is built (the handler answers
+        # 400), so the documented no-credential-query guarantee holds for both sides.
+        if _query_carries_credential(parsed_request.query):
+            raise ValueError(
+                "request target must not carry a credential-bearing query parameter"
+            )
         _reject_dot_segments(path_only)
         if self._prefix and (
             path_only == self._prefix

@@ -16,8 +16,11 @@ PYTHON ?= python3
 # up to THIS repository, so a temp checkout looked like a versioned one (a stub
 # paper-refine reported this repo's tag through git describe).  Fall back to
 # ``.tmp/`` only when mktemp cannot work, which is the read-only-sandbox case.
-TEST_TMPDIR ?= $(shell TMPDIR=/tmp mktemp -d 2>/dev/null)
-export TMPDIR := $(if $(TEST_TMPDIR),$(TEST_TMPDIR),$(CURDIR)/.tmp)
+#
+# The directory is created by the ``test`` recipe, not at parse time: a
+# ``TEST_TMPDIR ?= $(shell mktemp -d)`` line ran for ``make version`` and
+# ``make clean`` too and leaked one directory per make invocation.
+TEST_TMPDIR ?=
 
 .PHONY: check checks test check-copies sync-check version clean
 
@@ -31,8 +34,17 @@ checks:
 	@$(PYTHON) check_repo_commits.py
 
 test:
-	@mkdir -p $(TMPDIR)
-	@$(PYTHON) -m unittest discover -s tests -t . -p 'test_*.py'
+	@scratch="$(TEST_TMPDIR)"; \
+	if [ -z "$$scratch" ]; then \
+		scratch=$$(TMPDIR=/tmp mktemp -d 2>/dev/null); \
+		if [ -z "$$scratch" ]; then \
+			scratch="$(CURDIR)/.tmp"; \
+		else \
+			trap 'rm -rf "$$scratch"' EXIT INT TERM; \
+		fi; \
+	fi; \
+	mkdir -p "$$scratch" && \
+	TMPDIR="$$scratch" $(PYTHON) -m unittest discover -s tests -t . -p 'test_*.py'
 
 version:
 	@$(PYTHON) -m agent_common --version

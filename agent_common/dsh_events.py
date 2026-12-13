@@ -369,8 +369,11 @@ def classify_turn_end(event: Any) -> Optional[AgentFailure]:
     # The message is copied into journals and reports, so it must be redacted
     # before it is stored: an endpoint URL inside a transport error carries the
     # same secret the request did.  ``recovery.redact_text`` is the one text
-    # redactor; it is imported lazily so a bare-file import still works.
+    # redactor; it is imported lazily so a bare-file import still works.  The code
+    # reaches the same records through as_record()/one_line(), so it gets the same
+    # treatment; classification still uses the raw text.
     safe_text = _redact_message(text)
+    safe_code = _redact_message(code)
     detail = {}
     if status is not None:
         detail["status"] = status
@@ -381,7 +384,7 @@ def classify_turn_end(event: Any) -> Optional[AgentFailure]:
         detail["excerpt"] = safe_text[:400]
     return AgentFailure(
         kind,
-        code,
+        safe_code,
         safe_text or "the turn ended with an error and no message",
         kind in RETRYABLE_FAILURES,
         detail,

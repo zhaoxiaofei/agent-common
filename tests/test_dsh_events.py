@@ -168,6 +168,21 @@ class FailureClassificationTests(unittest.TestCase):
         self.assertNotIn("api_key=S", failure.message)
         self.assertNotIn("pw@", failure.as_record()["excerpt"])
 
+    def test_a_credential_in_the_code_is_redacted(self):
+        failure = dsh_events.classify_turn_end(
+            {
+                "type": "turn_end",
+                "reason": {
+                    "kind": "error",
+                    "code": "https://user:pw@host/v1",
+                    "error": {"message": "boom"},
+                },
+            }
+        )
+        self.assertNotIn("pw@", failure.code)
+        self.assertNotIn("pw@", failure.one_line())
+        self.assertNotIn("pw@", json.dumps(failure.as_record()))
+
     def test_the_status_code_survives(self):
         failure = dsh_events.classify_turn_end(
             self.event("upstream returned HTTP 503", code="")

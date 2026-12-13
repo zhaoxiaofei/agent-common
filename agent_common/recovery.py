@@ -139,6 +139,18 @@ _ASSIGNMENT_VALUE_RE = re.compile(
     r"(?i)(?:(?:bearer|basic)\s+)?"
     r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;}{]+)"
 )
+#: An ``Authorization`` header's value is the whole credential whatever scheme follows
+#: (``Digest``, ``Negotiate``, ``AWS4-HMAC-SHA256``, ...).  The scalar rule above masked
+#: only the scheme word and left the token in the journal.
+_AUTHORIZATION_VALUE_RE = re.compile(r"[^\n]+")
+
+
+def _authorization_key(key: Any) -> bool:
+    """Whether a compacted key names an ``Authorization`` header."""
+    compacted = "".join(
+        character for character in str(key or "").lower() if character.isalnum()
+    )
+    return compacted in ("authorization", "proxyauthorization")
 _URL_RE = re.compile(
     r"(?i)(?:"
     r"(?:[A-Za-z][A-Za-z0-9+.\-]*://"
@@ -329,8 +341,11 @@ def _redact_assignments(text: str) -> str:
             return "".join(pieces)
         pieces.append(text[position : match.end()])
         key = match.group("quoted") or match.group("key")
-        if _credential_key(key):
-            value = _ASSIGNMENT_VALUE_RE.match(text, match.end())
+        if _credential_key(key) or _authorization_key(key):
+            if _authorization_key(key):
+                value = _AUTHORIZATION_VALUE_RE.match(text, match.end())
+            else:
+                value = _ASSIGNMENT_VALUE_RE.match(text, match.end())
             if value is not None:
                 pieces.append(_redact_assignment_value(value.group(0)))
                 position = value.end()
@@ -696,6 +711,49 @@ def format_diagnostic(tier: Any, code: Any, message: str) -> str:
 _MAX_REDACT_DEPTH = 64
 
 
+def _redacted_key_text(key: Any) -> str:
+    """A mapping key as text for the credential predicate.
+
+    A bytes key is decoded rather than ``str()``-ed: ``str(b"api_key")`` is
+    ``"b'api_key'"``, whose compact spelling does not match the vocabulary.
+    """
+    if isinstance(key, (bytes, bytearray)):
+        return bytes(key).decode("utf-8", "replace")
+    return str(key)
+
+
+def _is_counter_value(value: Any) -> bool:
+    """Whether a value is the usage-counter shape the ``tokens`` exception covers."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    if isinstance(value, (list, tuple)):
+        return all(
+            isinstance(item, (int, float)) and not isinstance(item, bool)
+            for item in value
+        )
+    return False
+
+
+def _record_key_is_credential(key: Any, value: Any) -> bool:
+    """Whether this mapping entry must be masked, including the counter exception.
+
+    ``_record_credential_key`` subtracts ``tokens`` for every record mapping to keep
+    ``{"tokens": 5}`` readable.  That exception is about the counter *value*: a string
+    or list token under the same key is a real credential and stays masked.
+    """
+    text = _redacted_key_text(key)
+    if _record_credential_key(text) or _authorization_key(text):
+        return True
+    compacted = "".join(
+        character for character in text.lower() if character.isalnum()
+    )
+    if compacted in _RECORD_COUNTER_NAMES:
+        return not _is_counter_value(value)
+    return False
+
+
 def redact_value(
     value: Any, _seen: Optional[set] = None, _depth: int = 0
 ) -> Any:
@@ -705,8 +763,9 @@ def redact_value(
     ``{"api_key": "<redacted>"}``.
 
     Counterexample: a generation counter such as ``max_tokens`` is not a
-    credential and stays readable; a credential-bearing URL under an ordinary
-    key (``endpoint``) is still reduced to its credential-free shell.
+    credential and stays readable, including ``{"tokens": 5}``; a credential-bearing
+    URL under an ordinary key (``endpoint``) is still reduced to its
+    credential-free shell.
     """
     if _depth > _MAX_REDACT_DEPTH:
         return "<truncated>"
@@ -719,7 +778,7 @@ def redact_value(
         try:
             result = {}
             for key, item in value.items():
-                if isinstance(key, str) and _record_credential_key(key):
+                if _record_key_is_credential(key, item):
                     result[key] = "<redacted>"
                 else:
                     result[key] = redact_value(item, seen, _depth + 1)
@@ -742,6 +801,20 @@ def redact_value(
         # credential-named mapping key, so the structured path runs the same
         # scanner as the prose path.
         return redact_text(_redact_url(value))
+    if isinstance(value, (bytes, bytearray)):
+        # ``_json_safe`` would ``repr()`` the bytes and write the secret to the durable
+        # journal.  Scan the decoded text, but return the original object unchanged when
+        # there is nothing to mask so binary context is not altered.
+        raw = bytes(value)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = repr(raw)
+        redacted = redact_text(_redact_url(text))
+        if redacted == text:
+            return value
+        encoded = redacted.encode("utf-8", "replace")
+        return bytearray(encoded) if isinstance(value, bytearray) else encoded
     return value
 
 
@@ -1374,7 +1447,9 @@ class RecoveryJournal:
         Counterexample: a failed write does not raise; it is retained in
         ``pending``, copied to the fallback, and reported via ``audit_errors``.
         """
-        payload = dict(record)
+        payload = redact_value(dict(record))
+        if not isinstance(payload, dict):  # defensive: redact_value preserves mappings
+            payload = dict(record)
         with self._lock:
             self._seed_sequence()
             self._sequence = max(self._sequence, record_sequence(payload))

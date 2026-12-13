@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
 import json
+import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -517,6 +520,127 @@ class ManifestCheckerRobustnessTests(unittest.TestCase):
                 code, output = self._run([])
         self.assertEqual(code, 0)
         self.assertIn("read (copy_id abc123", output)
+
+    def test_a_nonexistent_root_fails_instead_of_checking_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "misspelled"
+            code, output = self._run(["--root", str(missing)])
+        self.assertEqual(code, 1)
+        self.assertIn("not an existing directory", output)
+
+    def test_a_broken_git_is_a_fail_line_not_a_traceback(self):
+        import check_repo_commits
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "repo-commits.json").write_text(
+                json.dumps({"copy_id": "abc123", "repos": []}), encoding="utf-8"
+            )
+            with mock.patch.object(
+                check_repo_commits.components,
+                "is_git_work_tree",
+                side_effect=RuntimeError("git is not installed"),
+            ):
+                code, output = self._run(["--root", str(root)])
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL cannot compare the manifest", output)
+
+
+class ScratchCollectionTests(unittest.TestCase):
+    """The Makefile's ``.tmp`` fallback is ignored by pytest collection (F07)."""
+
+    def _load_conftest(self):
+        path = Path(__file__).resolve().parents[1] / "conftest.py"
+        spec = importlib.util.spec_from_file_location("repo_conftest", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_the_dot_tmp_scratch_root_is_ignored_when_named_explicitly(self):
+        conftest = self._load_conftest()
+        probe = Path(__file__).resolve().parents[1] / ".tmp" / "pytest-copy"
+        self.assertIn(".tmp", conftest._RUN_ROOTS)
+        self.assertTrue(conftest.pytest_ignore_collect(probe, None))
+
+
+@unittest.skipUnless(shutil.which("make"), "make is not installed")
+class MakefileScratchTests(unittest.TestCase):
+    """The test target creates one quoted scratch dir, lazily, and cleans it (F27/F29)."""
+
+    ROOT = Path(__file__).resolve().parents[1]
+    TRUE = shutil.which("true")
+
+    def _make(self, *args, path=None):
+        env = dict(os.environ)
+        env["TMPDIR"] = "/tmp"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if path is not None:
+            env["PATH"] = str(path) + os.pathsep + env.get("PATH", "")
+        return subprocess.run(
+            [shutil.which("make"), *args],
+            cwd=str(self.ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def _fake_mktemp(self, directory):
+        real = shutil.which("mktemp")
+        self.assertIsNotNone(real)
+        log = directory / "calls.log"
+        script = directory / "mktemp"
+        # The Makefile pins ``TMPDIR=/tmp`` for its mktemp call, so a sandbox
+        # with a read-only /tmp would never create the directory (R01).  Give
+        # the real tool a writable root owned by this test instead; the
+        # auto-created directory is still removed by the recipe's trap.
+        root = directory / "mktemp-root"
+        root.mkdir()
+        script.write_text(
+            "#!/bin/sh\n"
+            "dir=$(%s -d -p %s)\n"
+            "printf '%%s\\n' \"$dir\" >> %s\n"
+            "printf '%%s\\n' \"$dir\"\n"
+            % (shlex.quote(real), shlex.quote(str(root)), shlex.quote(str(log))),
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return log
+
+    def test_a_spaced_scratch_path_is_created(self):
+        if self.TRUE is None:
+            self.skipTest("no true(1)")
+        with tempfile.TemporaryDirectory() as directory:
+            spaced = Path(directory) / "space dir"
+            completed = self._make(
+                "test", "PYTHON=%s" % self.TRUE, "TEST_TMPDIR=%s" % spaced
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertTrue(spaced.is_dir())
+
+    def test_unrelated_targets_do_not_create_a_scratch_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            log = self._fake_mktemp(directory)
+            for target in ("version", "clean"):
+                completed = self._make("-n", target, path=directory)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+            if log.exists():
+                self.fail(log.read_text())
+
+    def test_an_auto_created_scratch_directory_is_removed(self):
+        if self.TRUE is None:
+            self.skipTest("no true(1)")
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            log = self._fake_mktemp(directory)
+            completed = self._make(
+                "test", "PYTHON=%s" % self.TRUE, path=directory
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            created = [line for line in log.read_text().splitlines() if line]
+            self.assertEqual(len(created), 1, created)
+            self.assertFalse(Path(created[0]).exists(), created[0])
 
 
 if __name__ == "__main__":

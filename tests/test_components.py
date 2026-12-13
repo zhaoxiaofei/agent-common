@@ -215,5 +215,147 @@ class ManifestLocationTests(unittest.TestCase):
                 components.write_manifest(inside, components.collect_components(root))
 
 
+class NestedWorkTreeTests(unittest.TestCase):
+    """A directory inside a checkout is not its own component root (F08)."""
+
+    def make_repo(self, directory: str) -> Path:
+        root = Path(directory) / "repo"
+        root.mkdir()
+        git(root, "init", "-q")
+        (root / "a.txt").write_text("a\n")
+        git(root, "add", "a.txt")
+        git(root, "commit", "-q", "-m", "first")
+        return root
+
+    def test_a_plain_subdirectory_is_not_a_work_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_repo(directory)
+            sub = root / "sub"
+            sub.mkdir()
+            self.assertFalse(components.is_git_work_tree(sub))
+            with self.assertRaises(Exception) as caught:
+                components.collect_components(sub)
+            self.assertIn("not a git work tree", str(caught.exception))
+
+    def test_a_frozen_copy_inside_a_checkout_is_not_compared(self):
+        import shutil
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_repo(directory)
+            document = components.write_manifest(
+                root, components.collect_components(root)
+            )
+            self.assertEqual(components.manifest_problems(root, document), [])
+            frozen = root / "frozen"
+            shutil.copytree(
+                root, frozen, ignore=shutil.ignore_patterns(".git")
+            )
+            # The copied tree is a plain directory inside the checkout: the outer
+            # HEAD and the outer work-tree status are not this copy's components.
+            self.assertFalse(components.is_git_work_tree(frozen))
+            self.assertEqual(components.manifest_problems(frozen), [])
+
+
+class SubmoduleFailureTests(unittest.TestCase):
+    """A git failure is not "this repository has no submodules" (F09)."""
+
+    def test_a_failed_submodule_status_is_not_an_empty_component_list(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            git(root, "init", "-q")
+            (root / "a.txt").write_text("a\n")
+            git(root, "add", "a.txt")
+            git(root, "commit", "-q", "-m", "first")
+            real_git = components._git
+
+            def failing_git(path, *args):
+                if args[:2] == ("submodule", "status"):
+                    raise components.config_error(
+                        "fatal: no submodule mapping found in .gitmodules for path 'sub'"
+                    )
+                return real_git(path, *args)
+
+            document = components.write_manifest(
+                root, components.collect_components(root)
+            )
+            with mock.patch.object(components, "_git", side_effect=failing_git):
+                with self.assertRaises(Exception):
+                    components.collect_components(root)
+                # The checker must fail visibly, not accept the root-only rows it
+                # gets from the same silent fallback.
+                problems = components.manifest_problems(root, document)
+        self.assertTrue(
+            any("cannot compare the manifest" in problem for problem in problems),
+            problems,
+        )
+
+
+class NestedManifestLocationTests(unittest.TestCase):
+    """The digest-covered guard walks ancestors, not only ``root.name`` (F11)."""
+
+    def test_the_manifest_is_refused_inside_a_nested_agent_common_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            git(root, "init", "-q")
+            (root / "a.txt").write_text("a\n")
+            git(root, "add", "a.txt")
+            git(root, "commit", "-q", "-m", "first")
+            nested = root / "agent-common" / "plain" / "deep"
+            nested.mkdir(parents=True)
+            with self.assertRaises(Exception):
+                components.write_manifest(
+                    nested, components.collect_components(root)
+                )
+
+    def test_a_hidden_scratch_directory_below_agent_common_is_allowed(self):
+        # The Makefile's documented read-only-sandbox fallback creates a scratch
+        # checkout under <repo>/.tmp; when the repo itself is named agent-common that
+        # path is below the digest-covered name, but .tmp is not part of the digest.
+        with tempfile.TemporaryDirectory() as directory:
+            copy = Path(directory) / "agent-common" / ".tmp" / "copy"
+            copy.mkdir(parents=True)
+            document = components.write_manifest(copy, [])
+            self.assertEqual(components.read_manifest(copy)["copy_id"], document["copy_id"])
+
+    def test_an_arbitrary_hidden_directory_below_agent_common_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            nested = Path(directory) / "agent-common" / ".hidden" / "copy"
+            nested.mkdir(parents=True)
+            with self.assertRaises(Exception):
+                components.write_manifest(nested, [])
+
+
+class DirtyFlagTypeTests(unittest.TestCase):
+    """A string ``dirty`` flag is malformed, not truthy (F12)."""
+
+    def test_manifest_problems_rejects_a_non_boolean_dirty_flag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            git(root, "init", "-q")
+            (root / "a.txt").write_text("a\n")
+            git(root, "add", "a.txt")
+            git(root, "commit", "-q", "-m", "first")
+            document = components.write_manifest(
+                root, components.collect_components(root)
+            )
+            (root / "a.txt").write_text("changed\n")
+            for value in ("false", "0", 1, None):
+                with self.subTest(value=value):
+                    document["repos"][0]["dirty"] = value
+                    (root / components.MANIFEST_NAME).write_text(
+                        json.dumps(document), encoding="utf-8"
+                    )
+                    problems = components.manifest_problems(root, document)
+                    self.assertTrue(
+                        any("not a boolean" in problem for problem in problems),
+                        problems,
+                    )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

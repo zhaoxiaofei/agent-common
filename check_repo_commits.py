@@ -47,6 +47,11 @@ def main(argv=None) -> int:
     )
     args = parser.parse_args(argv)
     root = Path(args.root).resolve() if args.root else _default_root()
+    if not root.is_dir():
+        # A mistyped --root must not be reported as "this copy has no manifest"; the
+        # operator asked for a checkout that was never inspected.
+        print("FAIL %s is not an existing directory" % root)
+        return 1
     try:
         document = components.read_manifest(root)
     except Exception as exc:

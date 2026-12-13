@@ -22,6 +22,22 @@ from agent_common import describe
 REPO = Path(__file__).resolve().parents[1]
 PACKAGE = REPO / "agent_common"
 
+#: Identity overrides a caller (or CI) may have exported.  The negative cases below
+#: assert an unknown commit, so they must run without the parent's override: a test
+#: that inherited ``AGENT_COMMON_COMMIT`` failed only when the caller exported it.
+_IDENTITY_ENV = ("AGENT_COMMON_COMMIT", "AGENT_COMMON_DIRTY")
+
+
+def _child_env(**overrides: str) -> dict:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _IDENTITY_ENV
+    }
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.update(overrides)
+    return env
+
 
 class DescribeTests(unittest.TestCase):
     def test_the_record_is_json_safe_and_names_the_version(self):
@@ -50,7 +66,7 @@ class DescribeTests(unittest.TestCase):
                 [sys.executable, "-c", code],
                 capture_output=True,
                 text=True,
-                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                env=_child_env(),
             )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         record = json.loads(completed.stdout)
@@ -73,15 +89,39 @@ class DescribeTests(unittest.TestCase):
                 [sys.executable, "-c", code],
                 capture_output=True,
                 text=True,
-                env={
-                    **os.environ,
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "AGENT_COMMON_COMMIT": "a" * 40,
-                },
+                env=_child_env(AGENT_COMMON_COMMIT="a" * 40),
             )
         record = json.loads(completed.stdout)
         self.assertEqual(record["commit"], "a" * 40)
         self.assertEqual(record["source"], "env")
+
+
+class ExportedOverrideTests(unittest.TestCase):
+    """The negative cases are green when the caller exported an identity (F05)."""
+
+    def test_the_unknown_commit_cases_ignore_an_exported_override(self):
+        env = {
+            **os.environ,
+            "AGENT_COMMON_COMMIT": "b" * 40,
+            "AGENT_COMMON_DIRTY": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        for test in (
+            "tests.test_identity.DescribeTests."
+            "test_a_nested_copy_reports_an_unknown_commit",
+            "tests.test_identity.CommitFileTests."
+            "test_a_whitespace_only_commit_file_is_unknown",
+        ):
+            with self.subTest(test=test):
+                completed = subprocess.run(
+                    [sys.executable, "-m", "unittest", test],
+                    cwd=str(REPO),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
 
 
 class SharedErrorTaxonomyTests(unittest.TestCase):
@@ -131,7 +171,7 @@ class CommitFileTests(unittest.TestCase):
             )
             completed = subprocess.run(
                 [sys.executable, "-c", code], capture_output=True, text=True,
-                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                env=_child_env(),
             )
         record = json.loads(completed.stdout)
         self.assertEqual(record["commit"], "unknown")

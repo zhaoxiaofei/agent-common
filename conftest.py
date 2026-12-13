@@ -18,8 +18,9 @@ from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
 
-# Run trees and scratch roots: their contents are copies, never suites.
-_RUN_ROOTS = ("debug_runs", "tmp", "results", "logs")
+# Run trees and scratch roots: their contents are copies, never suites.  ``.tmp`` is
+# the Makefile's documented scratch fallback, so it must be ignored like ``tmp``.
+_RUN_ROOTS = ("debug_runs", "tmp", ".tmp", "results", "logs")
 
 collect_ignore = [name for name in _RUN_ROOTS if (_HERE / name).is_dir()]
 

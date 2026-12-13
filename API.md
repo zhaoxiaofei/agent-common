@@ -80,10 +80,13 @@ overlays it onto the caller's table; it owns no state, so the runtime stays the
 single owner of `AGENT_MODELS`.
 
 ```python
-from agent_common import catalog
+from pathlib import Path
+from agent_common import catalog, model_runtime
 
+# The caller supplies the catalog path; no private runtime name is needed.
+catalog_path = Path("/path/to/checkout/agent-common/agent_common/model_catalog.json")
 secrets = catalog.overlay_catalog(
-    model_runtime.AGENT_MODELS, model_runtime._MODEL_CATALOG_PATH,
+    model_runtime.AGENT_MODELS, catalog_path,
     missing_is_fatal=False,
 )
 # {} (or {model: base_url_credential}); None when a missing catalog was tolerated

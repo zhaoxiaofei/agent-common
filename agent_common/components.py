@@ -68,19 +68,20 @@ def _git(path: Path, *args: str) -> str:
 
 
 def is_git_work_tree(path: Path) -> bool:
-    """Whether ``path`` is inside a git work tree.
+    """Whether ``path`` is itself the top level of a git work tree.
 
     Example:
         ``is_git_work_tree(repo)`` is True for a checkout, so the manifest can be
         compared against git.
 
     Counterexample:
-        A frozen copy returns False.  That is not "unreadable": the manifest's
-        purpose is to describe a copy that has no history, so there is simply
-        nothing to compare.
+        A plain directory inside another checkout, or a frozen copy, returns
+        False.  That is not "unreadable": the manifest describes the root's own
+        history, and an enclosing repository's HEAD is not this root's commit.
+        A missing git, a timeout and an unreadable path still raise.
     """
     try:
-        return _git(path, "rev-parse", "--is-inside-work-tree").strip() == "true"
+        inside = _git(path, "rev-parse", "--is-inside-work-tree").strip() == "true"
     except Exception as exc:  # noqa: BLE001 - re-raised unless git denied the repository
         text = str(exc)
         # Only git itself saying "this is not a repository" means false.  A missing git,
@@ -89,6 +90,12 @@ def is_git_work_tree(path: Path) -> bool:
         if "not a git repository" in text or "not a git work tree" in text:
             return False
         raise
+    if not inside:
+        return False
+    # ``--is-inside-work-tree`` is True for any subdirectory of a checkout.  A manifest
+    # built from such a directory would record the *enclosing* repository's commit for a
+    # root that never contained that code, so the root must own the work-tree top level.
+    return _is_own_work_tree(Path(path))
 
 
 def _repos(root: Path) -> List[str]:
@@ -100,10 +107,11 @@ def _repos(root: Path) -> List[str]:
     path that does not exist).  The trailing describe suffix is stripped only when present.
     """
     paths = ["."]
-    try:
-        status = _git(root, "submodule", "status", "--recursive")
-    except Exception:  # noqa: BLE001 - a missing submodule config is not a component
-        return paths
+    # A repository with no submodules answers successfully with empty output.  Any
+    # failure here -- a corrupt ``.gitmodules``, a permission/configuration error -- means
+    # the component list is unknown, not that the copy has no submodules; swallowing it
+    # produced an incomplete manifest that ``manifest_problems`` then accepted.
+    status = _git(root, "submodule", "status", "--recursive")
     for line in status.splitlines():
         line = line.rstrip("\n")
         if len(line) < 3:
@@ -258,13 +266,33 @@ def write_manifest(
         makes every rewrite look like a different copy.
     """
     root = Path(root)
-    if root.name in ("agent-common", "agent_common"):
+    resolved_parts = Path(os.path.realpath(os.fspath(root))).parts
+    asset_component = ""
+    for index, part in enumerate(resolved_parts):
+        if part not in ("agent-common", "agent_common"):
+            continue
+        tail = resolved_parts[index + 1 :]
+        if not tail:
+            asset_component = part
+            break
+        # A scratch/control directory directly below the asset directory (the
+        # Makefile's documented ``.tmp`` fallback, or ``.git``) is not part of the
+        # digest-covered tree.  A plain nested directory is: ``<copy>/agent-common/nested``
+        # would put the manifest inside the asset directory.  Only these two names are
+        # exempt, so an arbitrary hidden directory is still refused.
+        if tail[0] in (".tmp", ".git"):
+            continue
+        asset_component = part
+        break
+    if asset_component:
         # The manifest records the copy, and the asset directory is covered by the bundle
         # digest: a manifest written inside it makes the copy disagree with the checkout it
-        # was frozen from (the documented counterexample above).
+        # was frozen from (the documented counterexample above).  Check every component,
+        # not only the last one: ``<copy>/agent-common/nested`` is still inside the
+        # digest-covered directory.
         raise config_error(
             "the component manifest belongs at the copy's top level, not inside the "
-            "digest-covered %s/ asset directory" % root.name
+            "digest-covered %s/ asset directory" % asset_component
         )
     if copy_id is None:
         existing = None
@@ -345,7 +373,14 @@ def manifest_problems(root: Path, document: Optional[Mapping[str, Any]] = None) 
             )
             continue
         by_path[str(row["path"])] = row
-    if not is_git_work_tree(root):
+    try:
+        has_git = is_git_work_tree(root)
+    except Exception as exc:  # noqa: BLE001 - a broken git is a reported problem
+        # ``is_git_work_tree`` re-raises a missing/broken git (only git's own "not a
+        # repository" answer means false).  A manifest in such a checkout must fail the
+        # comparison with a problem line, not escape as an unhandled traceback.
+        return problems + ["cannot compare the manifest: %s" % exc]
+    if not has_git:
         # A frozen copy: the manifest's whole purpose is that this copy has no
         # history to compare against.  Its structure was validated above.
         return problems
@@ -379,10 +414,17 @@ def manifest_problems(root: Path, document: Optional[Mapping[str, Any]] = None) 
                 "the manifest records %r at %s, the checkout is at %s"
                 % (entry.get("commit"), path, row["commit"])
             )
-        if bool(entry.get("dirty")) != row["dirty"]:
+        recorded_dirty = entry.get("dirty")
+        if not isinstance(recorded_dirty, bool):
+            # ``bool("false")`` and ``bool("0")`` are both True, which made a malformed
+            # manifest compare equal to a dirty checkout and pass the checker.
+            problems.append(
+                "the manifest's dirty field at %s is %r, not a boolean" % (path, recorded_dirty)
+            )
+        elif recorded_dirty != row["dirty"]:
             problems.append(
                 "the manifest records dirty=%s at %s, the checkout is dirty=%s"
-                % (entry.get("dirty"), path, row["dirty"])
+                % (recorded_dirty, path, row["dirty"])
             )
     for path in by_path:
         if path not in {row["path"] for row in actual}:

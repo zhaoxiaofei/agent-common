@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agent_common import llm_retry, model_runtime, recovery, redaction
+from agent_common import endpoint, llm_retry, model_runtime, recovery, redaction
 
 HERE = Path(__file__).resolve().parents[1]
 PACKAGE = HERE / "agent_common"
@@ -180,6 +180,88 @@ class VocabularySpellingTests(unittest.TestCase):
             )
         )
 
+
+
+class AuthorizationSchemeTests(unittest.TestCase):
+    """Every Authorization scheme is masked, not only Bearer/Basic (F19)."""
+
+    def test_non_bearer_schemes_do_not_leave_the_token(self):
+        cases = (
+            ("authorization: Digest abc123", "abc123"),
+            ("Authorization: Negotiate YIIabc", "YIIabc"),
+            (
+                "authorization: AWS4-HMAC-SHA256 Credential=AK/2024, Signature=SECRET",
+                "SECRET",
+            ),
+        )
+        for text, secret in cases:
+            with self.subTest(text=text):
+                redacted = recovery.redact_text(text)
+                self.assertNotIn(secret, redacted)
+                self.assertIn("<redacted>", redacted)
+                endpoint_redacted = endpoint._redact_free_text_credentials(text)
+                self.assertNotIn(secret, endpoint_redacted)
+                self.assertIn("<redacted>", endpoint_redacted)
+
+    def test_bearer_and_ordinary_prose_are_not_regressed(self):
+        self.assertNotIn("SECRET123", recovery.redact_text("Authorization: Bearer SECRET123"))
+        for text in ("the token expired", "max_tokens=512", "basic validation passed"):
+            with self.subTest(text=text):
+                self.assertEqual(recovery.redact_text(text), text)
+
+    def test_the_compact_proxy_authorization_spelling_is_masked(self):
+        for key in ("proxyAuthorization", "ProxyAuthorization", "proxyauthorization"):
+            text = "%s: Digest SECRET" % key
+            with self.subTest(key=key):
+                redacted = recovery.redact_text(text)
+                self.assertNotIn("SECRET", redacted)
+                self.assertIn("<redacted>", redacted)
+                endpoint_redacted = endpoint._redact_free_text_credentials(text)
+                self.assertNotIn("SECRET", endpoint_redacted)
+                self.assertIn("<redacted>", endpoint_redacted)
+                self.assertEqual(
+                    recovery.redact_value({key: "Digest SECRET"}),
+                    {key: "<redacted>"},
+                )
+
+
+class NonStringCredentialTests(unittest.TestCase):
+    """Bytes keys and values are scanned, not passed through (F20)."""
+
+    def test_a_bytes_key_is_still_a_credential(self):
+        self.assertEqual(
+            recovery.redact_value({b"api_key": "sk-live"}),
+            {b"api_key": "<redacted>"},
+        )
+
+    def test_a_bytes_value_is_scanned(self):
+        redacted = recovery.redact_value({"k": b"api_key=SECRET"})
+        self.assertNotIn(b"SECRET", redacted["k"])
+        self.assertIn(b"<redacted>", redacted["k"])
+
+    def test_the_journal_safe_form_has_no_secret(self):
+        result = recovery._json_safe(
+            recovery.redact_value({b"api_key": b"api_key=SECRET"})
+        )
+        self.assertNotIn("SECRET", json.dumps(result))
+
+
+class TokensCounterExceptionTests(unittest.TestCase):
+    """The ``tokens`` record exception is by value, not by name only (F21)."""
+
+    def test_numeric_tokens_are_still_counters(self):
+        self.assertEqual(recovery.redact_value({"tokens": 5}), {"tokens": 5})
+        self.assertEqual(
+            recovery.redact_value({"tokens": [1, 2]}), {"tokens": [1, 2]}
+        )
+
+    def test_a_real_token_under_tokens_is_masked(self):
+        for value in ("sk-live", ["sk-live"], {"nested": "sk-live"}):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    recovery.redact_value({"tokens": value}),
+                    {"tokens": "<redacted>"},
+                )
 
 
 class FrozensetExtensionTests(unittest.TestCase):

@@ -17,9 +17,10 @@ agent_common/                 the import package (underscores)
   catalog.py                  model_catalog.json validation and the table overlay
   components.py               repo-commits.json: every repo's commit + the copy's U-ID
   model_runtime.py            selection, providers and the harness patchers
+  proxy.py                    loopback request-preparation and compaction proxies
   model_catalog.json          canonical model-capacity catalog
   llm_policy.json             canonical per-LLM-call retry / dual-key policy
-  llm_retry.py                retry schedule, DSH overlay and loopback proxy
+  llm_retry.py                retry schedule, DSH overlay and the retrying loopback proxy
   dsh_events.py               dsh --json turn-end/error parsing and failure classes
   chat.py                     chat token budgeting and typed answer outcomes
                               (paper-refine + paper-refine-eval)
@@ -221,6 +222,10 @@ guaranteed by the pinned gitlink; it is not a property a script needs to hash.
   vocabulary and key predicate.  `model_runtime`, `recovery` and `llm_retry`
   import both; before it existed each carried a hand-mirrored frozenset and the
   three had drifted.
+* `proxy.py` — the loopback request-preparation and compaction proxies
+  (`start_prep_proxy`/`start_compaction_proxy` and their stop functions).  They
+  read the selection's provider settings and retry schedule through a call-time
+  `model_runtime` import, which keeps the module outside the runtime.
 * `dsh_events.py` — one definition of the two `dsh --json` turn-end shapes,
   the success allowlist, turn-end error extraction and a classified
   `AgentFailure` (transport/rate_limit/timeout/auth/context_window/capacity)

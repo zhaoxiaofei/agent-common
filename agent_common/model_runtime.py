@@ -167,7 +167,12 @@ if __package__:
         stop_retry_proxy,
     )
 else:  # pragma: no cover - a paper-refine frozen root has no package
-    from llm_retry import (  # type: ignore
+    # Load the sibling through its package, exactly as the bare branch above loads
+    # ``agent_common.proxy``: ``from llm_retry import ...`` bound a second module (same
+    # file, different ``sys.modules`` entry), so ``start_compaction_proxy`` from the
+    # package proxy registered in one registry while ``stop_retry_proxy`` here emptied
+    # another.  A global stop then left the compaction proxy running.
+    from agent_common.llm_retry import (  # type: ignore
         DOTS_WIRE_EFFORT,
         RetrySchedule,
         dots_compaction,
@@ -3175,8 +3180,12 @@ def effective_agent_model(cmd: Sequence[Any]) -> Dict[str, Any]:
         # reached the endpoint even though the value itself is redacted.
         _safe_endpoint, endpoint_secret = split_endpoint_credentials(endpoint)
         return {
-            "name": redact_endpoint_url(model_name),
-            "endpoint": redact_endpoint_url(endpoint),
+            # ``redact_endpoint_url`` only handles URL userinfo/query/fragment; a free-text
+            # ``--model-name api_key=SECRET`` and a credential-looking URL *path* stayed
+            # readable.  ``_redacted_endpoint_text`` runs the same free-text scanner the
+            # ``--model`` branch uses.
+            "name": _redacted_endpoint_text(model_name),
+            "endpoint": _redacted_endpoint_text(endpoint),
             "harness": _arg("--harness", "dsh"),
             # The record is secret-free: report only whether a key reached the
             # command, never its value.

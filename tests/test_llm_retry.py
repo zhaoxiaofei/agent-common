@@ -125,6 +125,18 @@ class ProxyTargetTests(unittest.TestCase):
                 self.assertEqual(proxy.upstream_base, base)
                 self.assertEqual(proxy.target_path("/chat"), expected)
 
+    def test_a_credential_bearing_client_query_is_refused(self):
+        proxy = RetryProxy("https://host/v1")
+        for target in (
+            "/v1/chat?api_key=SECRET",
+            "/v1/chat?x=1&tokens=SECRET",
+            "/v1/chat?x=1;password=SECRET",
+        ):
+            with self.subTest(target=target):
+                with self.assertRaises(ValueError):
+                    proxy.target_path(target)
+        self.assertEqual(proxy.target_path("/v1/chat?x=1"), "/v1/chat?x=1")
+
     def test_userinfo_and_fragment_are_rejected_instead_of_dropped(self):
         for url in (
             "https://user:secret@host/v1",

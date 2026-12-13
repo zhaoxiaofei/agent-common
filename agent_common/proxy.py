@@ -217,6 +217,16 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
         # though it does not start with ``/v1/``, and prefixing it as well
         # produced ``/v1/v1?x=1`` on the upstream.
         path_only = path.split("?", 1)[0]
+        # The configured target was checked at startup, but the client's own query
+        # was forwarded verbatim: ``?api_key=SECRET`` reached the provider even though
+        # the documented guarantee says a credential-bearing query is never forwarded.
+        if any(
+            _secret_query_key(key)
+            for key, _value in _query_pairs(parsed_path.query)
+        ):
+            raise ValueError(
+                "request target must not carry a credential-bearing query parameter"
+            )
         _reject_dot_segments(path_only)
         if path_only == "/v1" or path_only.startswith("/v1/"):
             path = path[3:]
