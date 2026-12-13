@@ -9,8 +9,8 @@ import sys
 sys.path.insert(0, "/path/to/checkout/agent-common")
 
 from agent_common import (
-    agent_cli, chat, dsh_events, errors, llm_retry, model_runtime, pausetime,
-    recovery, redaction, testperf,
+    agent_cli, chat, dsh_events, endpoint, errors, llm_retry, model_runtime,
+    pausetime, recovery, redaction, testperf,
 )
 ```
 
@@ -44,6 +44,34 @@ cannot make every run look modified.
 Counterexample: `describe()["commit"] == "unknown"` is a fact about the copy, not
 a licence to omit the field — record it and investigate why the copy lost its
 provenance.
+
+## `endpoint` — endpoint URLs, credential splitting and record redaction
+
+An endpoint URL is where a credential hides in plain sight: userinfo, a
+credential-named query parameter, a fragment.  `split_endpoint_credentials`
+returns the URL a live request may carry plus the secret moved to the key
+channel; `endpoint_credentials` says what a URL still carries (the rejection
+message); `redact_endpoint_url` is the record-safe form; `endpoint_base`
+normalizes a `/chat/completions` URL to the provider base.
+
+```python
+from agent_common import endpoint
+
+endpoint.split_endpoint_credentials("https://u:pw@host/v1?api_key=S")
+# ("https://host/v1", "pw")
+endpoint.endpoint_credentials("https://host/v1#api_key=S")
+# "fragment parameter 'api_key'"
+endpoint.endpoint_base("https://host/v1/chat/completions")
+# "https://host/v1"
+```
+
+The module lives beside `redaction` rather than inside `model_runtime` so a
+provider module can use it without the runtime's catalog state; it raises
+through `errors.config_error`, so a host that rebinds
+`model_runtime.ConfigError` still catches a bad endpoint.
+
+Counterexample: `redact_endpoint_url` is for records, not for a live request --
+it drops the query, and the request may need `model=`.
 
 ## `errors` — the shared error taxonomy
 
