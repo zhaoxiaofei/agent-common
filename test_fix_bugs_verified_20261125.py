@@ -27,7 +27,7 @@ from unittest import mock
 import check_cross_repo_consistency
 import check_llm_policy
 import check_model_catalog
-from agent_common import agent_cli, chat, dsh_events, llm_retry, model_runtime
+from agent_common import agent_cli, chat, dsh_events, llm_retry, model_runtime, proxy
 
 
 class RedactionTests(unittest.TestCase):
@@ -371,7 +371,9 @@ class ProxyTests(unittest.TestCase):
         handler.requestline = "POST /v1/chat HTTP/1.0"
         handler._headers_buffer = []
         handler.command = "POST"
-        with mock.patch.object(model_runtime, "_PREP_OPENER", Opener()):
+        # The prep proxy (and its opener) moved to agent_common.proxy in 0.9.8;
+        # patching the old module would have made this test assert nothing.
+        with mock.patch.object(proxy, "_PREP_OPENER", Opener()):
             handler._forward("POST", b"{}")
         self.assertEqual(len(errors), 1)
         self.assertTrue(errors[0].fp.closed)

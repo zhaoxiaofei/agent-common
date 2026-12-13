@@ -10,7 +10,7 @@ sys.path.insert(0, "/path/to/checkout/agent-common")
 
 from agent_common import (
     agent_cli, catalog, chat, dsh_events, endpoint, errors, llm_retry,
-    model_runtime, pausetime, recovery, redaction, testperf,
+    model_runtime, pausetime, proxy, recovery, redaction, testperf,
 )
 ```
 
@@ -66,6 +66,29 @@ secrets = catalog.overlay_catalog(
 Counterexample: `None` is not "no secrets".  It means the overlay did not run (a
 checkout without a catalog and a non-fatal policy), and the caller must keep its
 previous secrets instead of overwriting them with an empty map.
+
+## `proxy` — loopback request-preparation and compaction proxies
+
+`start_prep_proxy(target_base, prep)` starts a `127.0.0.1` server that merges a
+provider's `prep` object into the child's outgoing JSON; it returns the base URL
+the child should be pointed at.  `start_compaction_proxy(target_base)` does the
+same for the Dots summariser with the shared retry schedule.
+
+```python
+from agent_common import proxy
+
+base, err = proxy.start_prep_proxy("https://host/v1", {"temperature": 0})
+# ("http://127.0.0.1:41234/v1", "")
+proxy.stop_prep_proxy(base)
+```
+
+Both refuse redirects and hop-by-hop headers, bound the request body, and never
+forward a credential-bearing query.  The module reads the two stateful facts it
+needs (the selection's provider settings and the retry schedule) through a
+call-time import of `model_runtime`, which is why it can live outside it.
+
+Counterexample: a proxied base URL is not a record value -- it names loopback
+and a live port, not the provider.
 
 ## `endpoint` — endpoint URLs, credential splitting and record redaction
 
