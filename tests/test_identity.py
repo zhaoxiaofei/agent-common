@@ -84,10 +84,6 @@ class DescribeTests(unittest.TestCase):
         self.assertEqual(record["source"], "env")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SharedErrorTaxonomyTests(unittest.TestCase):
     """The shared ConfigError keeps its host's hierarchy across the split."""
 
@@ -140,3 +136,7 @@ class CommitFileTests(unittest.TestCase):
         record = json.loads(completed.stdout)
         self.assertEqual(record["commit"], "unknown")
         self.assertEqual(record["source"], "unknown")
+
+
+if __name__ == "__main__":
+    unittest.main()

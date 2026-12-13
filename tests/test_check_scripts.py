@@ -375,8 +375,6 @@ class LlmPolicyDocumentShapeTests(unittest.TestCase):
         self.assertIn("FAIL cannot read canonical policy", output)
 
 
-
-
 class PolicyDocumentationTests(unittest.TestCase):
     def test_the_description_does_not_claim_generated_per_checkout_copies(self):
         document = json.loads(
@@ -394,10 +392,6 @@ class PolicyDocumentationTests(unittest.TestCase):
             script,
         )
         self.assertNotIn("cp ", script)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestGrowthCheckerTests(unittest.TestCase):
@@ -483,3 +477,47 @@ class RepoManifestCheckerTests(unittest.TestCase):
             code, output = self._run(root)
         self.assertEqual(code, 1)
         self.assertIn("the checkout is at", output)
+
+
+
+class ManifestCheckerRobustnessTests(unittest.TestCase):
+    """A malformed manifest is a controlled FAIL, not a traceback."""
+
+    def _run(self, argv):
+        import check_repo_commits
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = check_repo_commits.main(argv)
+        return code, output.getvalue()
+
+    def test_a_structurally_invalid_manifest_fails_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "repo-commits.json").write_text(
+                json.dumps({"repos": []}), encoding="utf-8"
+            )
+            code, output = self._run(["--root", str(root)])
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL", output)
+        self.assertIn("copy_id", output)
+
+    def test_the_default_root_reads_the_manifest_one_level_up(self):
+        import check_repo_commits
+
+        with tempfile.TemporaryDirectory() as directory:
+            copy_root = Path(directory) / "copy"
+            (copy_root / "agent-common").mkdir(parents=True)
+            (copy_root / "repo-commits.json").write_text(
+                json.dumps({"copy_id": "abc123", "repos": []}), encoding="utf-8"
+            )
+            with mock.patch.object(
+                check_repo_commits, "ROOT", copy_root / "agent-common"
+            ):
+                code, output = self._run([])
+        self.assertEqual(code, 0)
+        self.assertIn("read (copy_id abc123", output)
+
+
+if __name__ == "__main__":
+    unittest.main()

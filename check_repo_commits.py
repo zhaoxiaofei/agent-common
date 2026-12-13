@@ -23,11 +23,30 @@ ROOT = Path(__file__).resolve().parent
 from agent_common import components  # noqa: E402
 
 
+def _default_root() -> Path:
+    """The checkout this script belongs to, or the copy root one level above it.
+
+    The manifest is written at the top level of a frozen copy, never inside the
+    ``agent-common/`` asset directory (see ``components``), and ``make check`` runs this
+    script from that directory.  Without the parent lookup the gate saw no manifest in every
+    consumer checkout and compared nothing.
+    """
+    parent = ROOT.parent
+    if (parent / components.MANIFEST_NAME).is_file():
+        return parent
+    return ROOT
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--root", default=str(ROOT), help="checkout to check (default: this repo)")
+    parser.add_argument(
+        "--root",
+        default=None,
+        help="checkout to check (default: this checkout's root, i.e. the directory that "
+        "carries the manifest, else this repository)",
+    )
     args = parser.parse_args(argv)
-    root = Path(args.root).resolve()
+    root = Path(args.root).resolve() if args.root else _default_root()
     try:
         document = components.read_manifest(root)
     except Exception as exc:
@@ -36,21 +55,24 @@ def main(argv=None) -> int:
     if document is None:
         print("OK no %s at %s (not a frozen copy)" % (components.MANIFEST_NAME, root))
         return 0
-    if not components.is_git_work_tree(root):
-        print(
-            "OK %s read (copy_id %s, %d repositor(ies)); this copy has no git to "
-            "compare against" % (components.MANIFEST_NAME, document["copy_id"][:12],
-                                 len(document["repos"]))
-        )
-        return 0
+    # ``manifest_problems`` validates the document structure even when the copy has no git,
+    # so a malformed manifest is a FAIL here instead of a KeyError/TypeError traceback.
     problems = components.manifest_problems(root, document)
     if problems:
         for problem in problems:
             print("FAIL %s" % problem)
         return 1
+    repositories = document.get("repos") or []
+    copy_id = str(document.get("copy_id") or "")[:12]
+    if not components.is_git_work_tree(root):
+        print(
+            "OK %s read (copy_id %s, %d repositor(ies)); this copy has no git to "
+            "compare against" % (components.MANIFEST_NAME, copy_id, len(repositories))
+        )
+        return 0
     print(
         "OK %s matches %d repositor(ies), copy_id %s"
-        % (components.MANIFEST_NAME, len(document["repos"]), document["copy_id"][:12])
+        % (components.MANIFEST_NAME, len(repositories), copy_id)
     )
     return 0
 

@@ -1389,10 +1389,6 @@ class ProxyOwnershipTests(unittest.TestCase):
             model_runtime.stop_prep_proxy(base)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class EndpointFragmentCredentialTests(unittest.TestCase):
     """A credential in a URL fragment is split out like a query credential.
 
@@ -1602,3 +1598,43 @@ class CatalogOverlayTests(unittest.TestCase):
             path.write_text(json.dumps({"schema_version": 2, "models": []}))
             with self.assertRaises(model_runtime.ConfigError):
                 catalog.overlay_catalog(self.table(), path, missing_is_fatal=True)
+
+
+
+class BareFileImportTests(unittest.TestCase):
+    """The documented bare-file import (``sys.path`` + ``import model_runtime``) still works."""
+
+    def test_a_bare_file_import_builds_the_runtime(self):
+        import subprocess
+        import sys
+
+        package_dir = Path(__file__).resolve().parents[1] / "agent_common"
+        code = (
+            "import sys, json\n"
+            "sys.path.insert(0, %r)\n"
+            "import model_runtime as runtime\n"
+            "print(json.dumps({\n"
+            "  'level': runtime.default_reasoning_level('qwen3.8-27b'),\n"
+            "  'error': runtime.ConfigError.__name__,\n"
+            "}))\n" % str(package_dir)
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        payload = json.loads(completed.stdout.strip())
+        self.assertEqual(payload["level"], "medium")
+        self.assertEqual(payload["error"], "ConfigError")
+
+
+class CatalogAnnotationTests(unittest.TestCase):
+    def test_the_public_annotations_resolve(self):
+        import typing
+
+        from agent_common import catalog
+
+        self.assertTrue(typing.get_type_hints(catalog.overlay_catalog))
+
+
+if __name__ == "__main__":
+    unittest.main()

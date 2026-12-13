@@ -49,8 +49,12 @@ class OneVocabularyTests(unittest.TestCase):
         shared = frozenset(redaction.CREDENTIAL_KEY_NAMES)
         self.assertEqual(set(model_runtime._CREDENTIAL_KEY_NAMES), set(shared))
         self.assertEqual(set(llm_retry._CREDENTIAL_QUERY_NAMES), set(shared))
+        # Recovery keeps two derived sets: the URL/free-text predicate uses the whole
+        # vocabulary (``?tokens=SECRET`` is a URL credential), and only the record-mapping
+        # predicate drops the counter.
+        self.assertEqual(set(recovery._CREDENTIAL_KEY_NAMES), set(shared))
         self.assertEqual(
-            set(recovery._CREDENTIAL_KEY_NAMES), set(shared) - {"tokens"}
+            set(recovery._RECORD_CREDENTIAL_KEY_NAMES), set(shared) - {"tokens"}
         )
 
     def test_no_module_carries_its_own_frozenset(self):
@@ -105,7 +109,14 @@ class SharedPredicateTests(unittest.TestCase):
         # the record path must keep `{"tokens": 5}` readable.
         self.assertTrue(model_runtime._credential_key("tokens"))
         self.assertTrue(llm_retry._credential_query_key("tokens"))
-        self.assertFalse(recovery._credential_key("tokens"))
+        self.assertTrue(recovery._credential_key("tokens"))
+        self.assertFalse(recovery._record_credential_key("tokens"))
+        # The URL path in recovery must actually redact it, not only classify it.
+        self.assertEqual(
+            recovery.redact_text("https://h/v1?tokens=SECRET"),
+            "https://h/v1?tokens=<redacted>",
+        )
+        self.assertEqual(recovery.redact_value({"tokens": 5}), {"tokens": 5})
 
     def test_a_tokens_query_credential_is_split_out_of_the_url(self):
         safe, secret = model_runtime.split_endpoint_credentials(
@@ -152,10 +163,6 @@ class FailClosedTests(unittest.TestCase):
         self.assertIn("token", names)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class VocabularySpellingTests(unittest.TestCase):
     def test_a_hyphenated_name_in_the_file_still_matches(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -172,3 +179,22 @@ class VocabularySpellingTests(unittest.TestCase):
                 "X-Amz-Signature", names=names, suffixes=suffixes
             )
         )
+
+
+
+class FrozensetExtensionTests(unittest.TestCase):
+    def test_a_frozenset_extension_is_compacted_like_a_list(self):
+        self.assertTrue(
+            redaction.credential_key(
+                "x-custom-ticket", names=frozenset({"x-custom-ticket"})
+            )
+        )
+        self.assertTrue(
+            redaction.credential_key(
+                "x-custom-ticket", names=["x-custom-ticket"]
+            )
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -206,15 +206,13 @@ def credential_key(
         ``token`` spelling and the ``_token`` suffix are secrets, or every usage
         counter would be masked and rejected.
     """
-    if names is None:
+    if names is None or names is CREDENTIAL_KEY_NAMES:
+        # The module's own canonical vocabulary is already compact: the hot path.
         vocabulary = CREDENTIAL_KEY_NAMES
-    elif isinstance(names, frozenset):
-        # The module globals are already compact frozensets: the hot path.
-        vocabulary = names
     else:
-        # An extension may hand over a plain list of ordinary spellings
-        # ("x-custom-ticket"); compact it once so a hyphen cannot silently make
-        # the entry unmatchable against the compacted input.
+        # An extension may hand over ordinary spellings ("x-custom-ticket"), whatever
+        # container it chose; a caller's frozenset is not assumed to be pre-compacted
+        # (that made the natural ``frozenset({"x-custom-ticket"})`` silently miss).
         vocabulary = frozenset(_compact(entry) for entry in names)
     suffix_list = CREDENTIAL_KEY_SUFFIXES if suffixes is None else tuple(suffixes)
     text = str(name or "").strip().lower()

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from .endpoint import _stored_endpoint_problem, split_endpoint_credentials
 from .errors import config_error

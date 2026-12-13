@@ -195,10 +195,6 @@ class ClassifyAnswerTests(unittest.TestCase):
         self.assertEqual(classify_answer(None, 10).kind, ANSWER_UNFINISHED)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MalformedChoiceTests(unittest.TestCase):
     """Remote input must produce a verdict, never an AttributeError."""
 
@@ -254,3 +250,17 @@ class HostileFinishReasonTests(unittest.TestCase):
             ).kind,
             ANSWER_TRUNCATED,
         )
+
+
+
+class UnknownEffortTests(unittest.TestCase):
+    def test_an_unknown_or_absent_level_has_no_lower_step(self):
+        # The full ladder starts at ``max``: recommending ``xhigh`` for an unknown level
+        # retried *above* whatever the caller asked for.
+        self.assertIsNone(next_lower_effort("turbo"))
+        self.assertIsNone(next_lower_effort(None))
+        self.assertIsNone(next_lower_effort(""))
+
+
+if __name__ == "__main__":
+    unittest.main()

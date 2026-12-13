@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import uuid
 from pathlib import Path
@@ -80,21 +81,42 @@ def is_git_work_tree(path: Path) -> bool:
     """
     try:
         return _git(path, "rev-parse", "--is-inside-work-tree").strip() == "true"
-    except BaseException:
-        return False
+    except Exception as exc:  # noqa: BLE001 - re-raised unless git denied the repository
+        text = str(exc)
+        # Only git itself saying "this is not a repository" means false.  A missing git,
+        # a 20 s timeout and an unreadable path are environment failures: reporting them as
+        # "frozen copy" silently disabled the comparison, so a stale manifest passed.
+        if "not a git repository" in text or "not a git work tree" in text:
+            return False
+        raise
 
 
 def _repos(root: Path) -> List[str]:
-    """The root's own path plus every submodule path, recursively."""
+    """The root's own path plus every submodule path, recursively.
+
+    ``git submodule status`` prints ``<flag><sha> <path>[ (<describe>)]``; the path is the
+    remainder and may contain spaces, so splitting the whole line into whitespace-separated
+    fields truncated ``sub dir`` to ``sub`` (and then read the parent repository's commit for a
+    path that does not exist).  The trailing describe suffix is stripped only when present.
+    """
     paths = ["."]
     try:
         status = _git(root, "submodule", "status", "--recursive")
-    except BaseException:
+    except Exception:  # noqa: BLE001 - a missing submodule config is not a component
         return paths
     for line in status.splitlines():
-        parts = line[1:].split()
-        if len(parts) >= 2:
-            paths.append(parts[1])
+        line = line.rstrip("\n")
+        if len(line) < 3:
+            continue
+        _flag, _separator, rest = line[1:].partition(" ")
+        if not _separator:
+            continue
+        path = rest.strip()
+        describe = re.match(r"^(?P<path>.*?)\s+\([^()]*\)$", path)
+        if describe is not None:
+            path = describe.group("path").strip()
+        if path:
+            paths.append(path)
     # A submodule path can repeat when a nested module is listed twice; keep the
     # first occurrence so the manifest has one row per repository.
     seen = set()
@@ -123,6 +145,33 @@ def _status_excluding_manifest(checkout: Path) -> str:
 
 
 
+#: The submodule states that mean "not checked out here", as opposed to an environment
+#: failure.  ``git -C <empty submodule directory>`` walks up to the parent work tree, so the
+#: answer must never be trusted without this check.
+_UNINITIALIZED_GIT_MESSAGES = (
+    "not a git repository",
+    "cannot change to",
+    "no such file or directory",
+)
+
+
+def _is_own_work_tree(checkout: Path) -> bool:
+    """Whether ``checkout`` is itself the work-tree top level (not an enclosing repo)."""
+    try:
+        toplevel = _git(checkout, "rev-parse", "--show-toplevel").strip()
+    except Exception as exc:  # noqa: BLE001 - only the missing-checkout cases are a skip
+        text = str(exc).lower()
+        if any(message in text for message in _UNINITIALIZED_GIT_MESSAGES):
+            return False
+        raise
+    if not toplevel:
+        return False
+    try:
+        return os.path.realpath(toplevel) == os.path.realpath(os.fspath(checkout))
+    except OSError:
+        return False
+
+
 def collect_components(root: Path) -> List[Dict[str, Any]]:
     """Every repository under ``root`` (the root itself included) and its state.
 
@@ -137,7 +186,9 @@ def collect_components(root: Path) -> List[Dict[str, Any]]:
     Counterexample:
         It raises for a directory that is not a git work tree -- a frozen copy has
         no history to collect, and the caller writes the manifest from the
-        checkout instead.
+        checkout instead.  An uninitialized or deinitialized submodule is the one
+        exception: its row carries ``commit: None`` and a ``skipped`` reason, never
+        the enclosing repository's commit.
     """
     root = Path(root)
     if not is_git_work_tree(root):
@@ -145,6 +196,16 @@ def collect_components(root: Path) -> List[Dict[str, Any]]:
     rows = []
     for path in _repos(root):
         checkout = root if path == "." else root / path
+        if path != "." and not _is_own_work_tree(checkout):
+            rows.append(
+                {
+                    "path": path,
+                    "commit": None,
+                    "dirty": False,
+                    "skipped": "not an initialized git work tree",
+                }
+            )
+            continue
         commit = _git(checkout, "rev-parse", "HEAD").strip()
         dirty = bool(_status_excluding_manifest(checkout))
         rows.append({"path": path, "commit": commit, "dirty": dirty})
@@ -197,6 +258,14 @@ def write_manifest(
         makes every rewrite look like a different copy.
     """
     root = Path(root)
+    if root.name in ("agent-common", "agent_common"):
+        # The manifest records the copy, and the asset directory is covered by the bundle
+        # digest: a manifest written inside it makes the copy disagree with the checkout it
+        # was frozen from (the documented counterexample above).
+        raise config_error(
+            "the component manifest belongs at the copy's top level, not inside the "
+            "digest-covered %s/ asset directory" % root.name
+        )
     if copy_id is None:
         existing = None
         try:
@@ -209,11 +278,7 @@ def write_manifest(
     document: Dict[str, Any] = {
         "copy_id": copy_id,
         "generated_at": _now(),
-        "repos": [
-            {"path": str(row["path"]), "commit": str(row["commit"]),
-             "dirty": bool(row.get("dirty"))}
-            for row in components
-        ],
+        "repos": [_manifest_row(row) for row in components],
     }
     if extra:
         document.update(dict(extra))
@@ -224,6 +289,20 @@ def write_manifest(
     return document
 
 
+def _manifest_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """One manifest row; an uninitialized repository is skipped, not given a commit."""
+    commit = row.get("commit")
+    entry: Dict[str, Any] = {"path": str(row["path"])}
+    if commit is None:
+        entry["commit"] = None
+        entry["dirty"] = False
+        entry["skipped"] = str(row.get("skipped") or "not an initialized git work tree")
+        return entry
+    entry["commit"] = str(commit)
+    entry["dirty"] = bool(row.get("dirty"))
+    return entry
+
+
 def manifest_problems(root: Path, document: Optional[Mapping[str, Any]] = None) -> List[str]:
     """Why the manifest at ``root`` disagrees with the checkout, or ``[]``.
 
@@ -231,7 +310,9 @@ def manifest_problems(root: Path, document: Optional[Mapping[str, Any]] = None) 
     every checked-out repository is listed; each listed commit matches; each
     ``dirty`` flag matches.  A repository that is not a git work tree (a frozen
     copy, or an uninitialized submodule) is not checked -- there is nothing to
-    compare against -- and is reported as skipped, not as a problem.
+    compare against -- and is reported as skipped, not as a problem.  A skipped
+    row is ``commit: null`` plus a ``skipped`` reason; a plain null commit without
+    one is a malformed row.
 
     Example:
         A committed checkout whose manifest was written after the last commit
@@ -258,6 +339,11 @@ def manifest_problems(root: Path, document: Optional[Mapping[str, Any]] = None) 
         if not isinstance(row, dict) or "path" not in row or "commit" not in row:
             problems.append("a manifest row is not {path, commit, dirty}: %r" % (row,))
             continue
+        if row.get("commit") is None and not row.get("skipped"):
+            problems.append(
+                "a manifest row records no commit and no skip reason: %r" % (row,)
+            )
+            continue
         by_path[str(row["path"])] = row
     if not is_git_work_tree(root):
         # A frozen copy: the manifest's whole purpose is that this copy has no
@@ -265,13 +351,28 @@ def manifest_problems(root: Path, document: Optional[Mapping[str, Any]] = None) 
         return problems
     try:
         actual = collect_components(root)
-    except BaseException as exc:
+    except Exception as exc:  # noqa: BLE001 - reported as a problem, never as success
         return problems + ["cannot compare the manifest: %s" % exc]
     for row in actual:
         path = row["path"]
         entry = by_path.get(path)
         if entry is None:
             problems.append("the manifest does not list the repository at %r" % path)
+            continue
+        if row.get("commit") is None:
+            # An uninitialized submodule has no commit to compare against; a manifest that
+            # records one describes a checkout that is no longer there.
+            if entry.get("commit") is not None:
+                problems.append(
+                    "the manifest records %r at %s, but that repository is not an "
+                    "initialized work tree" % (entry.get("commit"), path)
+                )
+            continue
+        if entry.get("commit") is None:
+            problems.append(
+                "the manifest records %s as skipped, the checkout is at %s"
+                % (path, row["commit"])
+            )
             continue
         if str(entry.get("commit")) != row["commit"]:
             problems.append(

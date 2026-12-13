@@ -52,34 +52,75 @@ else:  # imported as a bare file, outside the package: load the sibling by path
 # The catalog overlay and the endpoint helpers are imported after the redaction
 # bootstrap above: both import ``redaction`` themselves, which a bare-file load of
 # this module has to bind first.
-from .proxy import (  # noqa: E402
-    _NoRedirectHandler,
-    _PREP_OPENER,
-    _PrepProxyHandler,
-    _append_query,
-    _reject_dot_segments,
-    deep_merge,
-    compaction_proxy_target,
-    start_compaction_proxy,
-    start_prep_proxy,
-    stop_compaction_proxy,
-    stop_prep_proxy,
-)
-from . import catalog  # noqa: E402
-from .endpoint import (  # noqa: E402
-    _BEARER_TOKEN_RE,
-    _DIAGNOSTIC_CONTROL_RE,
-    _carries_unparsed_credential,
-    _redact_bearer_token,
-    _redact_free_text_credentials,
-    _safe_endpoint_text,
-    _stored_endpoint_problem,
-    endpoint_base,
-    endpoint_credentials,
-    endpoint_query_model,
-    redact_endpoint_url,
-    split_endpoint_credentials,
-)
+if __package__:  # imported as agent_common.<module>: the normal path
+    from .proxy import (  # noqa: E402
+        _NoRedirectHandler,
+        _PREP_OPENER,
+        _PrepProxyHandler,
+        _append_query,
+        _reject_dot_segments,
+        deep_merge,
+        compaction_proxy_target,
+        start_compaction_proxy,
+        start_prep_proxy,
+        stop_compaction_proxy,
+        stop_prep_proxy,
+    )
+    from . import catalog  # noqa: E402
+    from .endpoint import (  # noqa: E402
+        _BEARER_TOKEN_RE,
+        _DIAGNOSTIC_CONTROL_RE,
+        _carries_unparsed_credential,
+        _redact_bearer_token,
+        _redact_free_text_credentials,
+        _safe_endpoint_text,
+        _stored_endpoint_problem,
+        endpoint_base,
+        endpoint_credentials,
+        endpoint_query_model,
+        redact_endpoint_url,
+        split_endpoint_credentials,
+    )
+else:  # imported as a bare file: import the siblings through their own package
+    # The siblings are a package (they use relative imports), so a bare-file import
+    # cannot load them by path the way ``redaction`` is loaded.  Put the package root
+    # on sys.path and import them by their package name; the caller's bare module
+    # remains the runtime, and no second ``model_runtime`` is imported.
+    import sys as _sys
+    import pathlib as _pl
+
+    _package_root = str(_pl.Path(__file__).resolve().parent.parent)
+    if _package_root not in _sys.path:
+        _sys.path.insert(0, _package_root)
+    from agent_common.proxy import (  # noqa: E402
+        _NoRedirectHandler,
+        _PREP_OPENER,
+        _PrepProxyHandler,
+        _append_query,
+        _reject_dot_segments,
+        deep_merge,
+        compaction_proxy_target,
+        start_compaction_proxy,
+        start_prep_proxy,
+        stop_compaction_proxy,
+        stop_prep_proxy,
+    )
+    from agent_common import catalog  # noqa: E402
+    from agent_common.endpoint import (  # noqa: E402
+        _BEARER_TOKEN_RE,
+        _DIAGNOSTIC_CONTROL_RE,
+        _carries_unparsed_credential,
+        _redact_bearer_token,
+        _redact_free_text_credentials,
+        _safe_endpoint_text,
+        _stored_endpoint_problem,
+        endpoint_base,
+        endpoint_credentials,
+        endpoint_query_model,
+        redact_endpoint_url,
+        split_endpoint_credentials,
+    )
+    from agent_common.errors import ConfigError  # noqa: E402
 
 
 
@@ -931,8 +972,8 @@ def default_reasoning_level(model: Any) -> Optional[str]:
     Example:
         ``default_reasoning_level("deepseek-flash") == "high"``,
         ``default_reasoning_level("dots3-note-prev") == "high"`` and
-        ``default_reasoning_level("qwen3.8-27b") == "none"`` (the level that
-        actually answers; see the catalog evidence block).
+        ``default_reasoning_level("qwen3.8-27b") == "medium"`` (the catalog's
+        documented default; see the evidence block).
 
     Counterexample:
         ``default_reasoning_level("gpt-sol")`` and

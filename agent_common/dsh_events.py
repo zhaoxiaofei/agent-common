@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re as _re
+import sys as _sys
 from typing import Any, Mapping, Optional
 
 #: Turn-end statuses that mean the turn completed.  This is an allowlist: a
@@ -394,8 +395,21 @@ def _redact_message(text: str) -> str:
     try:
         if __package__:
             from . import recovery as _recovery
-        else:  # bare-file import: the package directory may not be importable
-            import recovery as _recovery
+        else:
+            # Bare-file import: load the sibling by path.  A plain ``import recovery`` binds
+            # any unrelated module of that name on sys.path (or raises), and the fallback
+            # below only strips URL userinfo/query -- ``api_key=SECRET`` was persisted.
+            import importlib.util as _ilu
+            import pathlib as _pl
+
+            _spec = _ilu.spec_from_file_location(
+                "_agent_common_recovery", _pl.Path(__file__).with_name("recovery.py")
+            )
+            _recovery = _ilu.module_from_spec(_spec)
+            # ``dataclasses`` resolves a class's module through ``sys.modules``; recovery.py
+            # has dataclasses, so the half-built module must be registered before it runs.
+            _sys.modules.setdefault("_agent_common_recovery", _recovery)
+            _spec.loader.exec_module(_recovery)
         return _recovery.redact_text(text)
     except Exception:  # pragma: no cover - redaction must never lose the failure
         return _redact_urls(text)

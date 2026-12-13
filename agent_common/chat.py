@@ -231,6 +231,11 @@ def next_lower_effort(level: object) -> Optional[str]:
         ``next_lower_effort("none") is None`` is not an error; it means the
         provider was already asked to answer without reasoning.
     """
+    text = str(level or "").strip().lower()
+    if not text or (text not in EFFORT_LADDER and text not in {"off", "none"}):
+        # An unknown/absent level gives no direction to step in: the full ladder starts at
+        # ``max``, so recommending ``xhigh`` would retry *above* whatever the caller used.
+        return None
     ladder = effort_ladder(level)
     return ladder[1] if len(ladder) > 1 else None
 

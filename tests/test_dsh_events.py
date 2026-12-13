@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from pathlib import Path
 
 from agent_common import dsh_events
 from agent_common.dsh_events import (
@@ -104,10 +105,6 @@ class TurnEndErrorTests(unittest.TestCase):
             turn_end_error({"kind": "Failed"}),
             "turn ended with an error",
         )
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class FailureClassificationTests(unittest.TestCase):
@@ -214,3 +211,34 @@ class StatusExtractionTests(unittest.TestCase):
         failure = self.failure("HTTP 500 internal server error")
         self.assertEqual(failure.kind, dsh_events.FAILURE_CAPACITY)
         self.assertTrue(failure.retryable)
+
+
+
+class BareFileRedactionTests(unittest.TestCase):
+    """A bare-file import must not silently degrade the failure-message redaction."""
+
+    def test_a_bare_file_load_redacts_a_credential_assignment(self):
+        import importlib.util
+        import sys
+
+        path = Path(__file__).resolve().parents[1] / "agent_common" / "dsh_events.py"
+        spec = importlib.util.spec_from_file_location("bare_dsh_events", path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["bare_dsh_events"] = module
+        try:
+            spec.loader.exec_module(module)
+            failure = module.classify_turn_end(
+                {
+                    "type": "turn_end",
+                    "status": "error",
+                    "message": "transport failed for https://h/v1 and api_key=SECRET2",
+                }
+            )
+        finally:
+            sys.modules.pop("bare_dsh_events", None)
+        self.assertNotIn("SECRET2", failure.detail.get("excerpt") or "")
+        self.assertNotIn("SECRET2", failure.message)
+
+
+if __name__ == "__main__":
+    unittest.main()

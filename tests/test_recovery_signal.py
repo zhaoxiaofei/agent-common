@@ -156,10 +156,6 @@ class SupersedeTests(unittest.TestCase):
             self.assertEqual(manifest["status_detail"], "interrupted (operator)")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class UnknownStatusRenderTests(unittest.TestCase):
     def test_a_family_with_a_note_keeps_the_family(self):
         # "partial (recovered)" names a family the caller stated precisely; it
@@ -212,3 +208,7 @@ class PortedStatusTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertIn("INTERRUPTED", text)
             self.assertIn("Status: **in_progress**", text)  # the live one
+
+
+if __name__ == "__main__":
+    unittest.main()

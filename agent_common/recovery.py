@@ -97,14 +97,28 @@ _CODE_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$")
 #: ``tokens`` everywhere, which stopped ``?tokens=SECRET`` being split out of an
 #: endpoint -- the drift this module set out to remove, in the other direction).
 _RECORD_COUNTER_NAMES = frozenset({"tokens"})
-_CREDENTIAL_KEY_NAMES = frozenset(_redaction.CREDENTIAL_KEY_NAMES) - _RECORD_COUNTER_NAMES
+#: The URL/query/free-text vocabulary keeps ``tokens``: ``?tokens=SECRET`` is a credential in
+#: a URL even though ``{"tokens": 5}`` is a usage counter in a record.
+_CREDENTIAL_KEY_NAMES = frozenset(_redaction.CREDENTIAL_KEY_NAMES)
+_RECORD_CREDENTIAL_KEY_NAMES = _CREDENTIAL_KEY_NAMES - _RECORD_COUNTER_NAMES
 _CREDENTIAL_KEY_SUFFIXES = _redaction.CREDENTIAL_KEY_SUFFIXES
 
 
 def _credential_key(name: Any) -> bool:
-    """Whether a mapping/assignment key looks like it carries a credential."""
+    """Whether a URL/query/free-text key looks like it carries a credential."""
     return _redaction.credential_key(
         name, names=_CREDENTIAL_KEY_NAMES, suffixes=_CREDENTIAL_KEY_SUFFIXES
+    )
+
+
+def _record_credential_key(name: Any) -> bool:
+    """Whether a mapping key in a record looks like a credential.
+
+    ``{"tokens": 5}`` is a usage counter, not a secret, so record keys use the reduced
+    vocabulary; text and URL paths use the full one.
+    """
+    return _redaction.credential_key(
+        name, names=_RECORD_CREDENTIAL_KEY_NAMES, suffixes=_CREDENTIAL_KEY_SUFFIXES
     )
 
 
@@ -705,7 +719,7 @@ def redact_value(
         try:
             result = {}
             for key, item in value.items():
-                if isinstance(key, str) and _credential_key(key):
+                if isinstance(key, str) and _record_credential_key(key):
                     result[key] = "<redacted>"
                 else:
                     result[key] = redact_value(item, seen, _depth + 1)

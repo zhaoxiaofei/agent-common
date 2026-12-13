@@ -195,7 +195,8 @@ make -C repos/agent-common sync-check    # release only: also compares checkouts
 
 `make check` is the gate every consumer runs; it validates the canonical data
 files, imports the shared loader that consumes them, and runs the suite with a
-scratch directory inside the checkout.  `make sync-check` additionally compares
+`mktemp` scratch directory (falling back to `.tmp/` inside the checkout only when
+`mktemp` cannot work).  `make sync-check` additionally compares
 the three submodule copies and probes their loaders, which is a release-time
 operation: while a canonical edit is rolled out the checkouts legitimately pin
 the previous commit, and a gate that failed during every bump would be ignored.
