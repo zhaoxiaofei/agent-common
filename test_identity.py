@@ -86,3 +86,32 @@ class DescribeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SharedErrorTaxonomyTests(unittest.TestCase):
+    """The shared ConfigError keeps its host's hierarchy across the split."""
+
+    def test_the_class_is_the_one_the_runtime_exports(self):
+        from agent_common import errors, model_runtime
+
+        self.assertIs(model_runtime.ConfigError, errors.ConfigError)
+
+    def test_the_helper_follows_a_host_rebinding(self):
+        from agent_common import errors, model_runtime
+
+        class HostError(Exception):
+            pass
+
+        original = model_runtime.ConfigError
+        model_runtime.ConfigError = HostError
+        try:
+            self.assertIsInstance(errors.config_error("x"), HostError)
+        finally:
+            model_runtime.ConfigError = original
+        self.assertIsInstance(errors.config_error("x"), errors.ConfigError)
+
+    def test_a_resolution_error_is_that_class(self):
+        from agent_common import model_runtime
+
+        with self.assertRaises(model_runtime.ConfigError):
+            model_runtime.resolve_agent_selection(model="no-such-model")

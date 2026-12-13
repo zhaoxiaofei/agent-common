@@ -37,6 +37,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 if __package__:  # imported as agent_common.<module>: the normal path
     from . import redaction as _redaction
+    from .errors import ConfigError
 else:  # imported as a bare file, outside the package: load the sibling by path
     # A plain ``import redaction`` would bind any unrelated module of that name
     # that happens to be on sys.path, so the sibling file is loaded explicitly.
@@ -88,21 +89,6 @@ else:  # pragma: no cover - a paper-refine frozen root has no package
     )
 
 
-class ConfigError(Exception):
-    """A model/harness configuration error.
-
-    The host repository may replace this class at import time (for example GDP
-    rebinds it to its own ``errors.ConfigError``) so callers keep their error
-    hierarchy.
-
-    Example:
-        ``resolve_agent_selection(model="unknown")`` raises this error (or the
-        host's rebound subclass).
-
-    Counterexample:
-        Do not catch broad ``Exception`` around a resolution call; that also
-        hides transport and programming errors the caller must see.
-    """
 
 # ---------------------------------------------------------------------------
 # Harnesses

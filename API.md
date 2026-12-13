@@ -9,8 +9,8 @@ import sys
 sys.path.insert(0, "/path/to/checkout/agent-common")
 
 from agent_common import (
-    agent_cli, chat, dsh_events, llm_retry, model_runtime, pausetime, recovery,
-    redaction, testperf,
+    agent_cli, chat, dsh_events, errors, llm_retry, model_runtime, pausetime,
+    recovery, redaction, testperf,
 )
 ```
 
@@ -44,6 +44,33 @@ cannot make every run look modified.
 Counterexample: `describe()["commit"] == "unknown"` is a fact about the copy, not
 a licence to omit the field — record it and investigate why the copy lost its
 provenance.
+
+## `errors` — the shared error taxonomy
+
+`ConfigError` is the one configuration error the package raises.  It lives in
+`agent_common/errors.py` rather than in `model_runtime` so a sibling module
+(endpoint parsing, provider generation) can raise the same class without
+importing the runtime, and so the host repository's rebinding of
+`model_runtime.ConfigError` keeps applying to every raise site.
+
+```python
+from agent_common import errors, model_runtime
+
+try:
+    model_runtime.resolve_agent_selection(model="unknown")
+except model_runtime.ConfigError as exc:      # the same class as errors.ConfigError
+    print(exc)
+```
+
+A host that rebinds `model_runtime.ConfigError` to its own class (GDP does) keeps
+its error hierarchy: `model_runtime` raises its module attribute, and a sibling
+module raises `errors.config_error(message)`, which resolves that attribute at
+call time.  Raising `errors.ConfigError` directly from a sibling would bypass the
+rebinding and reach the host as an internal error.
+
+Counterexample: do not identify the class by `type(exc).__module__ ==
+"agent_common.model_runtime"`; the class may live in a sibling module, so match
+the `agent_common` package and the class name (as GDP's adapter now does).
 
 ## `redaction` — the one credential vocabulary
 
