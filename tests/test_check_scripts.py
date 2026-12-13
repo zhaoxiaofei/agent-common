@@ -398,3 +398,41 @@ class PolicyDocumentationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestGrowthCheckerTests(unittest.TestCase):
+    """The suite's shape is checked, not its size: a new run-named file fails."""
+
+    def test_measure_counts_the_real_suite(self):
+        import check_test_growth
+
+        stats = check_test_growth.measure()
+        self.assertGreaterEqual(stats["modules"], 20)
+        self.assertGreaterEqual(stats["cases"], 500)
+        self.assertGreater(stats["lines"], 5000)
+
+    def test_the_current_tree_has_no_unexpected_run_module(self):
+        import check_test_growth
+
+        self.assertEqual(check_test_growth.unexpected_run_modules(), [])
+        self.assertEqual(check_test_growth.root_level_tests(), [])
+
+    def test_a_new_dated_run_module_is_refused(self):
+        import check_test_growth
+
+        with tempfile.TemporaryDirectory() as directory:
+            tests = Path(directory)
+            (tests / "test_fix_bugs_verified_20270101.py").write_text("")
+            (tests / "test_recovery_signal.py").write_text("")
+            self.assertEqual(
+                check_test_growth.unexpected_run_modules(tests),
+                ["test_fix_bugs_verified_20270101.py"],
+            )
+
+    def test_the_topic_regression_module_is_not_run_named(self):
+        import check_test_growth
+
+        self.assertFalse(check_test_growth.is_run_named(Path("test_fix_bugs_regressions.py")))
+        self.assertTrue(
+            check_test_growth.is_run_named(Path("test_fix_bugs_verified_20261125.py"))
+        )

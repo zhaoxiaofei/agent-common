@@ -31,6 +31,14 @@ check_*.py                    canonical data checks and the release cross-check
 tests/test_*.py               the suite; `make check` discovers it from the repo root
 ```
 
+## The suite is measured, not appended
+
+`check_test_growth.py` (part of `make check`) prints `modules, cases, lines` and
+fails when a **new dated run-named module** appears (`test_fix_bugs_verified_*`,
+`test_agent_common_fix_bugs_*`) or when a test module sits outside `tests/`.  The
+nine dated modules are the history and stay; a new case goes into the topic
+module that owns its area, so the suite's shape does not grow one file per run.
+
 ## Why the repository is hyphenated and the package is not
 
 Python project/distribution names may contain hyphens, but **import names must
