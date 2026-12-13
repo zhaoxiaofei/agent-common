@@ -182,3 +182,35 @@ class FailureClassificationTests(unittest.TestCase):
         failure = dsh_events.classify_turn_end(self.event("boom", code=""))
         json.dumps(failure.as_record())
         self.assertIn("not retryable", failure.one_line())
+
+
+class StatusExtractionTests(unittest.TestCase):
+    """Only a real HTTP status is a status."""
+
+    def failure(self, message):
+        return dsh_events.classify_turn_end(
+            {"type": "turn_end", "reason": {"kind": "error", "error": {"message": message}}}
+        )
+
+    def test_an_ordinary_number_is_not_a_status(self):
+        for message in ("max_tokens=512 truncated", "line 450 of the file"):
+            self.assertIsNone(self.failure(message).detail.get("status"), message)
+
+    def test_a_contextual_status_is_extracted(self):
+        self.assertEqual(self.failure("HTTP 503 from upstream").detail["status"], 503)
+        self.assertEqual(self.failure("status code 401").detail["status"], 401)
+
+    def test_a_bare_canonical_code_is_a_status(self):
+        self.assertEqual(self.failure("429 Too Many Requests").detail["status"], 429)
+
+    def test_a_numeric_substring_does_not_classify_as_auth(self):
+        # "1401" contains "401"; the substring rule made a retryable failure
+        # look like a non-retryable authentication failure.
+        failure = self.failure("trace id 1401 internal")
+        self.assertNotEqual(failure.kind, dsh_events.FAILURE_AUTH)
+        self.assertIsNone(failure.detail.get("status"))
+
+    def test_a_500_is_capacity(self):
+        failure = self.failure("HTTP 500 internal server error")
+        self.assertEqual(failure.kind, dsh_events.FAILURE_CAPACITY)
+        self.assertTrue(failure.retryable)

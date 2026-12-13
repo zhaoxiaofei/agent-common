@@ -62,12 +62,52 @@ __all__ = [
     "VERSION",
     "__version__",
     "describe",
+    "record_json",
     "source_commit",
     "source_dirty",
 ]
 
+
+def _git_toplevel() -> Optional[str]:
+    """The work-tree root containing the package, or ``None``.
+
+    A frozen copy is often dropped inside another repository's working tree
+    (a run root under a checkout).  Plain ``git -C`` then answers with *that*
+    repository's commit, which is a false attribution -- worse than "unknown".
+    The answer is accepted only when the enclosing work tree *is* the package's
+    own directory, which is the submodule/checkout case.  The answer is cached:
+    the commit and the dirty flag both ask, and neither may change mid-run.
+    """
+    if "toplevel" in _CACHE:
+        return _CACHE["toplevel"] or None
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(_HERE.parent), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        _CACHE["toplevel"] = ""
+        return None
+    toplevel = completed.stdout.strip()
+    try:
+        if not toplevel or Path(toplevel).resolve() != _HERE.parent:
+            _CACHE["toplevel"] = ""
+            return None
+    except OSError:
+        _CACHE["toplevel"] = ""
+        return None
+    _CACHE["toplevel"] = toplevel
+    return toplevel
+
+
 def _commit_from_git() -> Optional[str]:
-    """The HEAD commit of the checkout, or ``None`` outside a git work tree."""
+    """The HEAD commit of this package's own work tree, or ``None``."""
+    if _git_toplevel() is None:
+        return None
     try:
         completed = subprocess.run(
             ["git", "-C", str(_HERE.parent), "rev-parse", "HEAD"],
@@ -83,11 +123,41 @@ def _commit_from_git() -> Optional[str]:
     return commit or None
 
 
+def _resolve() -> Dict[str, str]:
+    """Resolve ``(commit, source)`` once, and cache the answer.
+
+    ``source`` is one of ``env``, ``file``, ``git`` or ``unknown``; it names where
+    the commit came from, so a record can say *why* it does or does not know.
+    """
+    if "commit" in _CACHE:
+        return {
+            "commit": _CACHE["commit"] or "unknown",
+            "source": _CACHE.get("source") or "unknown",
+        }
+    commit = (os.environ.get("AGENT_COMMON_COMMIT") or "").strip()
+    source = "env"
+    if not commit:
+        try:
+            commit = (_HERE / "COMMIT").read_text(encoding="utf-8").strip()
+        except OSError:
+            commit = ""
+        source = "file"
+    if not commit:
+        commit = _commit_from_git() or ""
+        source = "git"
+    if not commit:
+        source = "unknown"
+    _CACHE["commit"] = commit
+    _CACHE["source"] = source
+    return {"commit": commit or "unknown", "source": source}
+
+
 def source_commit() -> str:
     """The commit this package came from, or ``"unknown"``.
 
     Resolution order: the ``AGENT_COMMON_COMMIT`` environment variable, a
-    ``COMMIT`` file beside the package, the enclosing git work tree.  The result
+    ``COMMIT`` file beside the package, the enclosing git work tree -- but only
+    when that work tree is this package's own (see ``_git_toplevel``).  The result
     is cached: a run record asks once and the answer does not change mid-run.
 
     Example:
@@ -98,33 +168,23 @@ def source_commit() -> str:
         Do not treat ``"unknown"`` as "no commit exists"; it means this copy cannot
         name its source, which is exactly the condition a run record must show.
     """
-    if "commit" in _CACHE:
-        return _CACHE["commit"] or "unknown"
-    commit = (os.environ.get("AGENT_COMMON_COMMIT") or "").strip()
-    if not commit:
-        try:
-            commit = (_HERE / "COMMIT").read_text(encoding="utf-8").strip()
-        except OSError:
-            commit = ""
-    if not commit:
-        commit = _commit_from_git() or ""
-    _CACHE["commit"] = commit
-    return commit or "unknown"
+    return _resolve()["commit"]
 
 
 def source_dirty() -> bool:
     """Whether the source work tree had uncommitted changes, best effort.
 
-    ``AGENT_COMMON_DIRTY`` (``1``/``true``/``yes``) wins; otherwise a git work
-    tree is asked once and cached.  A copy that cannot answer reports ``False``:
-    an unknown state must not make every run look modified.
+    ``AGENT_COMMON_DIRTY`` (``1``/``true``/``yes``) wins; otherwise this
+    package's own git work tree is asked once and cached.  A copy that cannot
+    answer reports ``False``: an unknown state must not make every run look
+    modified, and another repository's dirty state is not this copy's state.
 
     Example:
         A packaged copy with no git and no override reports ``False``.
 
     Counterexample:
         ``False`` is not a promise that the copy is pristine; it means no dirty
-        state was detected, which is the only claim a redacted record can support.
+        state was detected, which is the only claim a record can support.
     """
     if "dirty" in _CACHE:
         return _CACHE["dirty"] == "1"
@@ -132,6 +192,8 @@ def source_dirty() -> bool:
     if override in {"1", "true", "yes", "on"}:
         dirty = "1"
     elif override in {"0", "false", "no", "off"}:
+        dirty = "0"
+    elif _git_toplevel() is None:
         dirty = "0"
     else:
         dirty = "0"
@@ -167,21 +229,13 @@ def describe() -> Dict[str, object]:
         returns JSON-serialisable values only, because it is written to
         ``state.json`` and to the generated markdown report.
     """
-    commit = source_commit()
-    if (os.environ.get("AGENT_COMMON_COMMIT") or "").strip():
-        source = "env"
-    elif (_HERE / "COMMIT").exists():
-        source = "file"
-    elif commit != "unknown":
-        source = "git"
-    else:
-        source = "unknown"
+    resolved = _resolve()
     return {
         "name": NAME,
         "version": VERSION,
-        "commit": commit,
+        "commit": resolved["commit"],
         "dirty": source_dirty(),
-        "source": source,
+        "source": resolved["source"],
     }
 
 

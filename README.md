@@ -74,20 +74,33 @@ host-owned source.  Its submodule files remain versioned *here* in
 ## Updating the shared runtime
 
 ```bash
-# 1. Edit and commit the canonical files in this repository.
+# 1. Release here: change, gate, commit, tag.
 cd repos/agent-common
-$EDITOR agent_common/model_runtime.py   # etc.
-git add -A && git commit -m "..."
+$EDITOR agent_common/model_runtime.py
+make check                                   # compile + data checks + suite
+git commit -am "..." && git tag -a v0.9.2 -m "..."
 
-# 2. Point each checkout at the new commit.
+# 2. Advance each pin (repeat per checkout, on the branch that checkout runs).
 cd repos/generic-debug-pipeline
-git -C agent-common fetch origin             # origin is the path in .gitmodules
-git -C agent-common checkout <sha>
-git add .gitmodules agent-common             # main/release only
-git commit -m "Update agent-common"
+git -C agent-common fetch origin
+git -C agent-common checkout v0.9.2
+make -C agent-common check                   # the shared gate, after the bump
+git add agent-common && git commit -m "Advance the shared runtime to 0.9.2"
+
+# 3. Prove the three checkouts agree.
+cd repos/agent-common && make sync-check
 ```
 
-`sync_llm_policy.sh` and `update_model_catalog.sh` are kept as convenience
+The submodule's configured `origin` is the GitLab URL; `.gitmodules` names
+`../agent-common`.  A release that has not been pushed yet can be pinned by
+fetching the local path explicitly
+(`git -C agent-common fetch /path/to/repos/agent-common v0.9.2`).
+
+The three checkouts in this installation track `dev`, so the pin is advanced on
+`dev`.  Only the gitlink changes in the parent — never the files under
+`agent-common/`.
+
+`sync_llm_policy.sh` and `update_model_catalog.sh` remain as convenience
 wrappers that check out the pinned submodule commit in all three checkouts.
 
 ## Public API and documentation

@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -43,6 +44,24 @@ def _reap(proc: subprocess.Popen) -> None:
             except OSError:
                 pass
 
+
+def _wait_for_marker(path: Path, proc: subprocess.Popen, timeout: float = 10.0) -> bool:
+    """Wait until the child writes ``path`` (or exits), without a fixed sleep.
+
+    The pause tests used to stop the orchestrator after a fixed 0.15 s sleep,
+    which races interpreter start-up: on a loaded machine the stop could land
+    before the orchestrator started waiting, and the test then failed about one
+    run in three.  The orchestrator now marks the moment it starts waiting and
+    the test stops it only after that mark exists.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return True
+        if proc.poll() is not None:
+            return path.exists()
+        time.sleep(0.005)
+    return path.exists()
 
 @unittest.skipUnless(
     os.name == "posix" and os.path.isdir("/proc") and hasattr(signal, "SIGSTOP"),
@@ -104,50 +123,99 @@ class PauseAwareTimeoutTests(unittest.TestCase):
             _reap(proc)
 
     def test_a_stopped_orchestrator_does_not_consume_the_budget(self):
-        script = textwrap.dedent(
-            """
-            import subprocess, sys
-            sys.path.insert(0, %r)
-            from agent_common import pausetime
+        # The orchestrator waits on a child that exits only when the test
+        # releases it; the test stops the orchestrator before releasing, and it
+        # stays stopped for longer than the whole budget.  A stopped orchestrator
+        # consumes no active time, so the wait must still succeed -- and a
+        # wall-clock implementation must fail, so the test discriminates rather
+        # than passing because the child happened to exit.
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "waiting"
+            release = Path(directory) / "release"
+            # Bounded: a failed assertion above must not leave a grandchild
+            # polling a deleted file for ever.
+            child_code = (
+                "import pathlib, time\n"
+                "deadline = time.monotonic() + 30\n"
+                "while not pathlib.Path(%r).exists() and time.monotonic() < deadline:\n"
+                "    time.sleep(0.01)\n" % (str(release),)
+            )
+            script = textwrap.dedent(
+                """
+                import pathlib, subprocess, sys
+                sys.path.insert(0, %r)
+                from agent_common import pausetime
 
-            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.5)"])
-            sys.exit(pausetime.wait(child, 0.4))
-            """
-            % str(HERE)
-        )
-        proc = subprocess.Popen([PYTHON, "-c", script])
-        try:
-            time.sleep(0.15)
-            os.kill(proc.pid, signal.SIGSTOP)
-            time.sleep(0.6)
-            os.kill(proc.pid, signal.SIGCONT)
-            self.assertEqual(proc.wait(timeout=5), 0)
-        finally:
-            _reap(proc)
+                child = subprocess.Popen([sys.executable, "-c", %r])
+                pathlib.Path(%r).write_text("waiting")
+                sys.exit(pausetime.wait(child, 1.0))
+                """
+                % (str(HERE), child_code, str(marker))
+            )
+            proc = subprocess.Popen(
+                [PYTHON, "-c", script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.assertTrue(
+                    _wait_for_marker(marker, proc), "the orchestrator never waited"
+                )
+                os.kill(proc.pid, signal.SIGSTOP)
+                release.write_text("go")  # the child exits while we are stopped
+                time.sleep(1.6)  # longer than the 1.0 s budget
+                os.kill(proc.pid, signal.SIGCONT)
+                self.assertEqual(proc.wait(timeout=10), 0, proc.stderr.read())
+            finally:
+                _reap(proc)
 
     def test_a_stopped_orchestrator_does_not_consume_the_communicate_budget(self):
-        script = textwrap.dedent(
-            """
-            import subprocess, sys
-            sys.path.insert(0, %r)
-            from agent_common import pausetime
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "waiting"
+            release = Path(directory) / "release"
+            # Bounded: a failed assertion above must not leave a grandchild
+            # polling a deleted file for ever.
+            child_code = (
+                "import pathlib, time\n"
+                "deadline = time.monotonic() + 30\n"
+                "while not pathlib.Path(%r).exists() and time.monotonic() < deadline:\n"
+                "    time.sleep(0.01)\n" % (str(release),)
+            )
+            script = textwrap.dedent(
+                """
+                import pathlib, subprocess, sys
+                sys.path.insert(0, %r)
+                from agent_common import pausetime
 
-            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"],
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            pausetime.communicate(child, timeout=0.4)
-            sys.exit(0)
-            """
-            % str(HERE)
-        )
-        proc = subprocess.Popen([PYTHON, "-c", script])
-        try:
-            time.sleep(0.15)
-            os.kill(proc.pid, signal.SIGSTOP)
-            time.sleep(0.6)
-            os.kill(proc.pid, signal.SIGCONT)
-            self.assertEqual(proc.wait(timeout=5), 0)
-        finally:
-            _reap(proc)
+                child = subprocess.Popen(
+                    [sys.executable, "-c", %r],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                pathlib.Path(%r).write_text("waiting")
+                pausetime.communicate(child, timeout=1.0)
+                sys.exit(0)
+                """
+                % (str(HERE), child_code, str(marker))
+            )
+            proc = subprocess.Popen(
+                [PYTHON, "-c", script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                self.assertTrue(
+                    _wait_for_marker(marker, proc), "the orchestrator never waited"
+                )
+                os.kill(proc.pid, signal.SIGSTOP)
+                release.write_text("go")
+                time.sleep(1.6)
+                os.kill(proc.pid, signal.SIGCONT)
+                self.assertEqual(proc.wait(timeout=10), 0, proc.stderr.read())
+            finally:
+                _reap(proc)
 
     def test_communicate_returns_output(self):
         proc = _spawn("import sys; print('hello'); print('world')")

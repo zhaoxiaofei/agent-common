@@ -73,6 +73,11 @@ FAIL_CLOSED_SUFFIXES = (
 )
 
 
+def _compact(name: Any) -> str:
+    """A key reduced to lowercase alphanumerics (the vocabulary's spelling)."""
+    return "".join(character for character in str(name or "").lower() if character.isalnum())
+
+
 def load_vocabulary(
     path: Optional[Path] = None,
 ) -> Tuple[Tuple[str, ...], Tuple[str, ...], str]:
@@ -129,7 +134,19 @@ def load_vocabulary(
                 "credential vocabulary %s has a non-string name %r"
                 % (document_path, entry),
             )
-        clean_names.append(entry.strip().lower())
+        # A name is matched against the compacted key, so the file may spell it
+        # either way: "X-Amz-Signature" would otherwise never match
+        # "xamzsignature" and would silently be an ordinary parameter.
+        compacted = _compact(entry)
+        if not compacted:
+            # An empty spelling would make the empty key a credential.
+            return (
+                tuple(sorted(FAIL_CLOSED_NAMES)),
+                tuple(FAIL_CLOSED_SUFFIXES),
+                "credential vocabulary %s has a name with no alphanumeric "
+                "character %r" % (document_path, entry),
+            )
+        clean_names.append(compacted)
     clean_suffixes = []
     for entry in suffixes:
         if not isinstance(entry, str) or not entry.startswith("_"):
@@ -144,18 +161,7 @@ def load_vocabulary(
 
 
 #: Every credential spelling, as a frozenset for O(1) membership.
-CREDENTIAL_KEY_NAMES = frozenset(FAIL_CLOSED_NAMES)
-#: Every credential suffix (``_token``, ``_password`` ...).
-CREDENTIAL_KEY_SUFFIXES = tuple(FAIL_CLOSED_SUFFIXES)
-#: Why the fallback vocabulary is in use, or ``""`` for a healthy load.
-VOCABULARY_PROBLEM = "not loaded"
-
 CREDENTIAL_KEY_NAMES, CREDENTIAL_KEY_SUFFIXES, VOCABULARY_PROBLEM = load_vocabulary()
-
-
-def _compact(name: Any) -> str:
-    """A key reduced to lowercase alphanumerics (the vocabulary's spelling)."""
-    return "".join(character for character in str(name or "").lower() if character.isalnum())
 
 
 def normalize_key(name: Any) -> str:

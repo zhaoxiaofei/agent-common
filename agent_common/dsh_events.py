@@ -176,19 +176,46 @@ RETRYABLE_FAILURES = frozenset(
 )
 
 _URL_IN_TEXT = _re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s\"'<>]+")
-_STATUS_IN_TEXT = _re.compile(r"\b(?:HTTP\s*)?([45]\d\d)\b")
+#: An HTTP status is only taken from "HTTP 5xx" / "status 429" context, or from
+#: a bare canonical code.  A bare ``[45]\d\d`` matched ordinary numbers --
+#: ``max_tokens=512`` became "status 512" and was persisted in the record.
+_STATUS_WITH_CONTEXT = _re.compile(
+    r"(?i)\b(?:http(?:\s*error)?[\s/]*|status(?:\s+code)?[\s:=]*)([45]\d\d)\b"
+)
+_STATUS_BARE = _re.compile(r"\b([45]\d\d)\b")
+#: Codes that are unambiguously an HTTP status when they appear bare.
+_CANONICAL_STATUS_CODES = frozenset(
+    {400, 401, 402, 403, 404, 405, 408, 409, 410, 413, 415, 422, 429,
+     500, 501, 502, 503, 504, 505, 529}
+)
 _RATE_LIMIT_WORDS = ("rate limit", "rate_limit", "too many requests", "quota",
                      "resource_exhausted", "resource exhausted")
 _TIMEOUT_WORDS = ("timeout", "timed out", "etimedout", "deadline_exceeded",
                   "deadline exceeded")
 _AUTH_WORDS = ("unauthorized", "invalid api key", "invalid_api_key",
-               "authentication", "permission denied", "forbidden", "401", "403")
+               "authentication", "permission denied", "forbidden")
 _CONTEXT_WORDS = ("maximum context", "context length", "context_length",
                   "too many tokens", "context window")
-_CAPACITY_WORDS = ("overloaded", "capacity", "service unavailable", "502",
-                   "503", "504", "server error")
+_CAPACITY_WORDS = ("overloaded", "capacity", "service unavailable", "server error")
 _TRANSPORT_WORDS = ("transport", "connection reset", "econnreset", "econnrefused",
                     "socket", "network", "broken pipe", "epipe", "tls")
+
+
+def _extract_status(text: str) -> Optional[int]:
+    """The HTTP status a failure message names, or ``None``.
+
+    A number is only a status when the message says so ("HTTP 503", "status
+    429") or when it is a canonical bare code; ``max_tokens=512`` and ``line
+    450`` are not statuses.
+    """
+    match = _STATUS_WITH_CONTEXT.search(text)
+    if match:
+        return int(match.group(1))
+    for candidate in _STATUS_BARE.finditer(text):
+        code = int(candidate.group(1))
+        if code in _CANONICAL_STATUS_CODES:
+            return code
+    return None
 
 
 class AgentFailure:
@@ -265,8 +292,30 @@ class AgentFailure:
         return "AgentFailure(kind=%r, retryable=%r)" % (self.kind, self.retryable)
 
 
-def _classify_text(text: str) -> str:
+#: What an explicit HTTP status means for the retry decision.
+_STATUS_CLASSES = {
+    401: FAILURE_AUTH,
+    403: FAILURE_AUTH,
+    429: FAILURE_RATE_LIMIT,
+    408: FAILURE_TIMEOUT,
+    529: FAILURE_CAPACITY,
+}
+
+
+def _classify_text(text: str, status: Optional[int] = None) -> str:
     lowered = text.lower()
+    if status is not None:
+        if status in _STATUS_CLASSES:
+            return _STATUS_CLASSES[status]
+        if 500 <= status < 600:
+            return FAILURE_CAPACITY
+        if status in (400, 413, 422) and any(
+            word in lowered for word in _CONTEXT_WORDS
+        ):
+            return FAILURE_CONTEXT_WINDOW
+    # The text decides when no status was named.  Numbers are not consulted
+    # here: a substring match on "401" classified "trace id 1401" as a
+    # non-retryable auth failure.
     if any(word in lowered for word in _RATE_LIMIT_WORDS):
         return FAILURE_RATE_LIMIT
     if any(word in lowered for word in _TIMEOUT_WORDS):
@@ -314,16 +363,16 @@ def classify_turn_end(event: Any) -> Optional[AgentFailure]:
             code = code or str(error.get("code") or "").strip()
         text = text or str(reason.get("message") or "")
     text = text or str(event.get("message") or "")
-    kind = _classify_text(" ".join([code, text]))
+    status = _extract_status(text) or _extract_status(code)
+    kind = _classify_text(" ".join([code, text]), status)
     # The message is copied into journals and reports, so it must be redacted
     # before it is stored: an endpoint URL inside a transport error carries the
     # same secret the request did.  ``recovery.redact_text`` is the one text
     # redactor; it is imported lazily so a bare-file import still works.
     safe_text = _redact_message(text)
     detail = {}
-    match = _STATUS_IN_TEXT.search(text)
-    if match:
-        detail["status"] = int(match.group(1))
+    if status is not None:
+        detail["status"] = status
     url = _URL_IN_TEXT.search(text)
     if url:
         detail["url"] = _redact_url(url.group(0))

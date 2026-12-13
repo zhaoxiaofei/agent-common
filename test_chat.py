@@ -197,3 +197,17 @@ class ClassifyAnswerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MalformedChoiceTests(unittest.TestCase):
+    """Remote input must produce a verdict, never an AttributeError."""
+
+    def test_a_non_object_message_is_not_a_crash(self):
+        for message in ("oops", ["x"], None, 7):
+            problem = classify_answer(
+                {"finish_reason": "stop", "message": message}, 100
+            )
+            self.assertEqual(problem.kind, ANSWER_EMPTY, message)
+
+    def test_a_non_object_choice_is_unfinished(self):
+        self.assertEqual(classify_answer("nonsense", 10).kind, ANSWER_UNFINISHED)

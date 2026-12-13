@@ -1497,3 +1497,35 @@ class SelectionRecordSchemaTests(unittest.TestCase):
         )
         self.assertEqual(record["model_name"], "custom-7b")
         self.assertEqual(record["endpoint"], "https://gw.example/v1")
+
+
+class CodexEffortTranslationTests(unittest.TestCase):
+    """Codex has no off/none spelling; every route must translate it.
+
+    Only the qwen branch used to translate, so ``--reasoning-effort none`` on the
+    GPT, Dots or config-owned route sent ``model_reasoning_effort="off"`` to a CLI
+    that does not document it.
+    """
+
+    def args(self, model, harness="gpt-codex"):
+        selection = model_runtime.resolve_agent_selection(
+            harness=harness, model=model
+        )
+        return model_runtime.codex_provider_args(selection)
+
+    def test_every_family_translates_off_to_the_lowest_level(self):
+        with mock.patch.dict(os.environ, {"PAPER_AGENT_REASONING_EFFORT": "none"}):
+            for model in ("dots3-note-preview", "qwen38-27b", "deepseek-flash"):
+                args = self.args(model)
+                self.assertIn('model_reasoning_effort="minimal"', args, model)
+                self.assertNotIn('model_reasoning_effort="off"', args, model)
+
+    def test_the_gpt_route_translates_an_off_override(self):
+        with mock.patch.dict(os.environ, {"PAPER_AGENT_REASONING_EFFORT": "off"}):
+            args = self.args("gpt-sol")
+        self.assertIn('model_reasoning_effort="minimal"', args)
+
+    def test_a_documented_level_is_passed_through(self):
+        with mock.patch.dict(os.environ, {"PAPER_AGENT_REASONING_EFFORT": "high"}):
+            args = self.args("dots3-note-preview")
+        self.assertIn('model_reasoning_effort="high"', args)

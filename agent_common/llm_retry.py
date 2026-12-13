@@ -34,18 +34,17 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 if __package__:  # imported as agent_common.<module>: the normal path
     from . import redaction as _redaction
-else:  # imported as a bare file, outside the package
-    try:
-        import redaction as _redaction
-    except ImportError:  # the package directory is not on sys.path either
-        import importlib.util as _ilu
-        import pathlib as _pl
+else:  # imported as a bare file, outside the package: load the sibling by path
+    # A plain ``import redaction`` would bind any unrelated module of that name
+    # that happens to be on sys.path, so the sibling file is loaded explicitly.
+    import importlib.util as _ilu
+    import pathlib as _pl
 
-        _spec = _ilu.spec_from_file_location(
-            "_agent_common_redaction", _pl.Path(__file__).with_name("redaction.py")
-        )
-        _redaction = _ilu.module_from_spec(_spec)
-        _spec.loader.exec_module(_redaction)
+    _spec = _ilu.spec_from_file_location(
+        "_agent_common_redaction", _pl.Path(__file__).with_name("redaction.py")
+    )
+    _redaction = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_redaction)
 
 
 #: Connection-scoped headers that must never be copied from the client to the

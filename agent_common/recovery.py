@@ -35,18 +35,17 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 if __package__:  # imported as agent_common.<module>: the normal path
     from . import redaction as _redaction
-else:  # imported as a bare file, outside the package
-    try:
-        import redaction as _redaction
-    except ImportError:  # the package directory is not on sys.path either
-        import importlib.util as _ilu
-        import pathlib as _pl
+else:  # imported as a bare file, outside the package: load the sibling by path
+    # A plain ``import redaction`` would bind any unrelated module of that name
+    # that happens to be on sys.path, so the sibling file is loaded explicitly.
+    import importlib.util as _ilu
+    import pathlib as _pl
 
-        _spec = _ilu.spec_from_file_location(
-            "_agent_common_redaction", _pl.Path(__file__).with_name("redaction.py")
-        )
-        _redaction = _ilu.module_from_spec(_spec)
-        _spec.loader.exec_module(_redaction)
+    _spec = _ilu.spec_from_file_location(
+        "_agent_common_redaction", _pl.Path(__file__).with_name("redaction.py")
+    )
+    _redaction = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_redaction)
 
 
 try:  # POSIX advisory locking; the in-process lock still covers non-POSIX hosts.
@@ -371,7 +370,18 @@ RUN_STATUSES = (
     "failed",
     "blocked",
     "interrupted",
+    # A run the fail-tier threshold stopped: it did not fail on its own, but it
+    # did not reach its end either. `paper-refine` records it for `--fail-tier`
+    # terminations; without it here the report said "unknown", which claims the
+    # reporter learned nothing.
+    "terminated",
+    # Finished, but not cleanly enough to call `completed`: `paper-refine`'s
+    # non-certified verdict (for example `decide` with no completed round). It
+    # was the operator's one signal that the run was degraded rather than
+    # blocked, and it must not collapse into `unknown`.
+    "degraded",
     "start_failed",
+    "unknown",
 )
 
 #: Outcomes that need no human review: the run continued on its own.
@@ -382,9 +392,11 @@ def normalize_status(value: Any) -> Tuple[str, str]:
     """Split a run status into ``(canonical status, free-text detail)``.
 
     A canonical spelling keeps an empty detail; an ``interrupted ...`` variant
-    collapses to ``interrupted`` with the original text as the detail; any other
-    unknown value is reported as ``failed`` -- a run whose end state is not
-    understood is not a completed run.
+    collapses to ``interrupted`` with the original text as the detail; anything
+    else becomes ``unknown`` with the original text preserved.  An unrecognised
+    status is *not* recorded as ``failed``: that would assert a failure nobody
+    observed, and it turned a report line such as "completed with warnings" into
+    "failed".
 
     Example:
         ``normalize_status("interrupted (operator)") ==
@@ -393,16 +405,30 @@ def normalize_status(value: Any) -> Tuple[str, str]:
     Counterexample:
         ``normalize_status("Completed")`` returns ``("completed", "")``; the
         canonical spelling is lowercase and the detail is only for a variant.
+        A reader that needs "did this run succeed" must test ``== "completed"``,
+        because ``unknown`` is neither a success nor a failure.
     """
     text = str(value or "").strip()
     lowered = text.lower()
     if not lowered:
-        return ("failed", "no status was recorded")
+        return ("unknown", "no status was recorded")
     if lowered in RUN_STATUSES:
         return (lowered, "")
+    if lowered in ("in progress", "in-progress"):
+        # The human spelling of the canonical id. `paper-refine` passed
+        # "IN PROGRESS" to the renderer, so the live section said `unknown`
+        # and `mark_interrupted` had nothing to look for.
+        return ("in_progress", "")
     if lowered.startswith("interrupted"):
         return ("interrupted", text)
-    return ("failed", text)
+    # A canonical family followed by a parenthesised note -- `paper-refine`'s
+    # `partial (not every configured round is complete)` -- IS that family, with
+    # the note kept as the detail. Falling through to `unknown` threw away a
+    # status the caller had stated precisely.
+    for name in RUN_STATUSES:
+        if lowered.startswith(name + " ("):
+            return (name, text)
+    return ("unknown", text)
 
 
 def review_required(outcome: Any, code: str = "") -> bool:
@@ -1708,7 +1734,14 @@ class MarkdownReport:
                 return 0
             if not text:
                 return 0
-            marker = "Status: **IN PROGRESS**"
+            # `render_run_markdown` writes the CANONICAL status, so a live
+            # section reads `Status: **in_progress**`. The historical
+            # upper-case spelling is still accepted: a report written by an
+            # older runtime must stay markable, and old journals outlive an
+            # upgrade. Searching only for `IN PROGRESS` matched nothing this
+            # renderer produces, so every run reported "unknown" and an
+            # interrupted run was never marked (2026-12-13).
+            markers = ("Status: **in_progress**", "Status: **IN PROGRESS**")
             replacement = "Status: **INTERRUPTED** (the process ended before finalizing this run)"
             changed = 0
             for run_id in re.findall(r"<!-- recovery-run:([^ ]+) -->", text):
@@ -1723,14 +1756,16 @@ class MarkdownReport:
                 if end_index == -1:
                     continue
                 section = text[start_index + len(start):end_index]
-                if marker in section:
-                    text = (
-                        text[:start_index + len(start)]
-                        + section.replace(marker, replacement)
-                        + end
-                        + text[end_index + len(end):]
-                    )
-                    changed += 1
+                for marker in markers:
+                    if marker in section:
+                        text = (
+                            text[:start_index + len(start)]
+                            + section.replace(marker, replacement)
+                            + end
+                            + text[end_index + len(end):]
+                        )
+                        changed += 1
+                        break
             if changed:
                 self._write(text)
             return changed

@@ -298,7 +298,12 @@ def classify_answer(
             ANSWER_UNFINISHED,
             "the chat completion choice is not an object: no answer is available",
         )
-    message = choice.get("message") or {}
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        # A provider may answer with a bare string, a list or null.  Treating it
+        # as a message object raised AttributeError inside the classifier, which
+        # is remote input -- it must produce a verdict, not a crash.
+        message = {}
     finish_reason = choice.get("finish_reason")
     content = message_text(message.get("content"))
     reasoning = reasoning_text(message)

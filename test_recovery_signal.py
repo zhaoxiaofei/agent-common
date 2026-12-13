@@ -48,13 +48,22 @@ class StatusTests(unittest.TestCase):
             ("interrupted", "interrupted (operator)"),
         )
 
-    def test_an_unknown_status_is_not_a_success(self):
+    def test_an_unknown_status_is_unknown_not_failed(self):
+        # Recording "failed" would assert a failure nobody observed (and turned
+        # "completed with warnings" into "failed" in the report).
         status, detail = r.normalize_status("mystery")
-        self.assertEqual(status, "failed")
+        self.assertEqual(status, "unknown")
         self.assertEqual(detail, "mystery")
 
-    def test_an_empty_status_is_not_a_success(self):
-        self.assertEqual(r.normalize_status(""), ("failed", "no status was recorded"))
+    def test_an_empty_status_is_unknown(self):
+        self.assertEqual(r.normalize_status(""), ("unknown", "no status was recorded"))
+
+    def test_an_unknown_status_never_renders_as_failed(self):
+        text = r.render_run_markdown(
+            "run-1", status="completed with warnings", records=[]
+        )
+        self.assertIn("Status: **unknown**", text)
+        self.assertIn("Status detail: `completed with warnings`", text)
 
 
 class ReviewTests(unittest.TestCase):
@@ -149,3 +158,57 @@ class SupersedeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnknownStatusRenderTests(unittest.TestCase):
+    def test_a_family_with_a_note_keeps_the_family(self):
+        # "partial (recovered)" names a family the caller stated precisely; it
+        # kept that family even when unknown values still rendered as "unknown".
+        text = r.render_run_markdown(
+            "run-1", status="partial (recovered)", records=[]
+        )
+        self.assertIn("Status: **partial**", text)
+        self.assertIn("partial (recovered)", text)
+
+    def test_an_unrecognised_variant_is_unknown(self):
+        text = r.render_run_markdown(
+            "run-1", status="completed with warnings", records=[]
+        )
+        self.assertIn("Status: **unknown**", text)
+        self.assertIn("completed with warnings", text)
+
+
+class PortedStatusTests(unittest.TestCase):
+    """Spellings paper-refine actually records must keep their family."""
+
+    def test_the_human_spelling_of_in_progress_is_canonical(self):
+        for spelling in ("IN PROGRESS", "in progress", "in-progress"):
+            self.assertEqual(r.normalize_status(spelling)[0], "in_progress")
+
+    def test_a_family_with_a_note_keeps_the_family(self):
+        status, detail = r.normalize_status(
+            "partial (not every configured round is complete)"
+        )
+        self.assertEqual(status, "partial")
+        self.assertIn("not every configured round", detail)
+
+    def test_paper_refine_run_statuses_are_canonical(self):
+        for status in ("degraded", "terminated"):
+            self.assertEqual(r.normalize_status(status), (status, ""))
+
+    def test_mark_interrupted_marks_a_canonically_rendered_live_section(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "RECOVERY.md"
+            report = r.MarkdownReport(path)
+            report.upsert_section(
+                "crashed",
+                r.render_run_markdown("crashed", status="in_progress", records=[]),
+            )
+            report.upsert_section(
+                "live",
+                r.render_run_markdown("live", status="in_progress", records=[]),
+            )
+            self.assertEqual(report.mark_interrupted("live"), 1)
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("INTERRUPTED", text)
+            self.assertIn("Status: **in_progress**", text)  # the live one

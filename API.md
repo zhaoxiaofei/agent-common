@@ -30,14 +30,16 @@ the JSON-safe identity every consumer is expected to write into its run record;
 import agent_common
 
 record = agent_common.describe()
-# {"name": "agent-common", "version": "0.9.0", "commit": "...",
+# {"name": "agent-common", "version": "0.9.1", "commit": "...",
 #  "dirty": False, "source": "git"}
 ```
 
 The commit is resolved from `AGENT_COMMON_COMMIT`, then a `COMMIT` file beside
-the package, then the enclosing git work tree; a copy that can resolve neither
-reports `"unknown"` (never `None`), and `source_dirty()` reports `False` when it
-cannot tell, so an unknown state cannot make every run look modified.
+the package, then *this package's own* git work tree -- never an outer repository
+that merely contains the copy, which would attribute the copy to code it never
+came from.  A copy that can resolve neither reports `"unknown"` (never `None`),
+and `source_dirty()` reports `False` when it cannot tell, so an unknown state
+cannot make every run look modified.
 
 Counterexample: `describe()["commit"] == "unknown"` is a fact about the copy, not
 a licence to omit the field — record it and investigate why the copy lost its

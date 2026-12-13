@@ -128,3 +128,21 @@ class FailClosedTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VocabularySpellingTests(unittest.TestCase):
+    def test_a_hyphenated_name_in_the_file_still_matches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "credential_names.json"
+            path.write_text(
+                json.dumps({"names": ["X-Amz-Signature"], "suffixes": ["_token"]}),
+                encoding="utf-8",
+            )
+            names, suffixes, problem = redaction.load_vocabulary(path)
+        self.assertEqual(problem, "")
+        self.assertEqual(names, ("xamzsignature",))
+        self.assertTrue(
+            redaction.credential_key(
+                "X-Amz-Signature", names=names, suffixes=suffixes
+            )
+        )

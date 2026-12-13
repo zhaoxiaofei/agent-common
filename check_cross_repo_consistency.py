@@ -6,7 +6,9 @@ the check exercises the loader that actually ships in that repository rather
 than re-reading the JSON.  A probe that cannot run, omits an expected model or
 omits an expected field is a failure, not an empty (consistent-looking) result.
 Byte-identity of the shared package in all three submodule checkouts is checked
-first by ``check_model_catalog.py`` and ``check_shared_package.py``.
+first by ``check_model_catalog.py --copies`` and ``check_llm_policy.py --copies``
+(the pinned gitlink guarantees it; the copies are compared at release time, not
+on every gate run).
 
     python3 repos/agent-common/check_cross_repo_consistency.py
 """
