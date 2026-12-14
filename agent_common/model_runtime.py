@@ -2223,13 +2223,31 @@ def selection_problem(
         given to :func:`dsh_patch_text` when the selection is the ``default``
         sentinel, or the preflight inspects the wrong family.
     """
-    if selection is None or selection.model is None:
+    if selection is None:
         return ""
     if dry_run:
         # Do not evaluate the request-side settings at all: an invalid operator
         # override must not turn the documented dry-run no-op into an exception.
         return ""
     effective = _effective_selection(selection, raw_model)
+    if effective.model is None:
+        if not raw_model:
+            return ""
+        normalized = normalize_agent_model(str(raw_model))
+        if (
+            not agent_model_is_endpoint(str(raw_model))
+            and normalized != MODEL_DEFAULT
+            and normalized not in AGENT_MODELS
+        ):
+            return (
+                "unknown model %r; use one of %s, or an http(s) "
+                "chat-completions endpoint URL"
+                % (
+                    _redacted_endpoint_text(str(raw_model)),
+                    ", ".join(AGENT_MODEL_CHOICES),
+                )
+            )
+        return ""
     try:
         settings = _provider_family_settings(effective)
     except ConfigError as exc:
@@ -2982,6 +3000,7 @@ def claude_model_arg(
         raise ConfigError(
             "a custom --agent-model endpoint cannot run on claude-code; use dsh"
         )
+    _reject_cross_family_raw_model(selection, raw_model)
     # A raw model may be a credentialed non-URL value; the child argv is
     # world-readable, so keep only the credential-free shape.
     raw = _redacted_endpoint_text(raw_model)

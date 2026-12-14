@@ -203,7 +203,10 @@ operation: while a canonical edit is rolled out the checkouts legitimately pin
 the previous commit, and a gate that failed during every bump would be ignored.
 
 Byte identity between a checkout's submodule copy and this repository is
-guaranteed by the pinned gitlink; it is not a property a script needs to hash.
+guaranteed in normal operation by the pinned gitlink; the release-time
+`make sync-check` additionally hashes each submodule copy against the canonical
+files (`check_model_catalog.py --copies`, `check_llm_policy.py --copies`) to
+detect local drift or a mis-copy.
 
 ## Shared logic modules
 

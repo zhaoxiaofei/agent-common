@@ -107,6 +107,14 @@ def _repos(root: Path) -> List[str]:
     path that does not exist).  The trailing describe suffix is stripped only when present.
     """
     paths = ["."]
+    configured = set()
+    gitmodules = root / ".gitmodules"
+    if gitmodules.is_file():
+        listing = _git(root, "config", "-f", ".gitmodules", "--list")
+        for entry in listing.splitlines():
+            key, separator, value = entry.partition("=")
+            if separator and key.endswith(".path"):
+                configured.add(value.strip())
     # A repository with no submodules answers successfully with empty output.  Any
     # failure here -- a corrupt ``.gitmodules``, a permission/configuration error -- means
     # the component list is unknown, not that the copy has no submodules; swallowing it
@@ -119,10 +127,17 @@ def _repos(root: Path) -> List[str]:
         _flag, _separator, rest = line[1:].partition(" ")
         if not _separator:
             continue
-        path = rest.strip()
-        describe = re.match(r"^(?P<path>.*?)\s+\([^()]*\)$", path)
+        raw_path = rest.strip()
+        path = raw_path
+        describe = re.match(r"^(?P<path>.*?)\s+\([^()]*\)$", raw_path)
         if describe is not None:
-            path = describe.group("path").strip()
+            candidate = describe.group("path").strip()
+            # A real path may itself end in `` (v1)``; only strip the suffix
+            # when the unstripped path is neither configured nor present.
+            if raw_path in configured or (root / raw_path).exists():
+                path = raw_path
+            else:
+                path = candidate
         if path:
             paths.append(path)
     # A submodule path can repeat when a nested module is listed twice; keep the
@@ -146,7 +161,9 @@ def _status_excluding_manifest(checkout: Path) -> str:
     """
     lines = []
     for line in _git(checkout, "status", "--porcelain").splitlines():
-        if line[3:].strip() == MANIFEST_NAME or line[3:].strip().endswith("/" + MANIFEST_NAME):
+        # Exclude only the top-level manifest itself; a tracked nested
+        # ``sub/repo-commits.json`` is ordinary repository content.
+        if line[3:].strip() == MANIFEST_NAME:
             continue
         lines.append(line)
     return "\n".join(lines)
@@ -237,7 +254,7 @@ def read_manifest(root: Path) -> Optional[Dict[str, Any]]:
         raise config_error("cannot read %s: %s" % (path, exc)) from None
     try:
         document = json.loads(text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise config_error("%s is not valid JSON: %s" % (path, exc)) from None
     if not isinstance(document, dict):
         raise config_error("%s must be a JSON object, not %s" % (path, type(document).__name__))
@@ -295,21 +312,17 @@ def write_manifest(
             "digest-covered %s/ asset directory" % asset_component
         )
     if copy_id is None:
-        existing = None
-        try:
-            existing = read_manifest(root) or {}
-        except BaseException:
-            existing = {}
+        existing = read_manifest(root) or {}
         copy_id = str(existing.get("copy_id") or "")
     if not copy_id:
         copy_id = uuid.uuid4().hex
-    document: Dict[str, Any] = {
-        "copy_id": copy_id,
-        "generated_at": _now(),
-        "repos": [_manifest_row(row) for row in components],
-    }
-    if extra:
-        document.update(dict(extra))
+    # Extra metadata is merged first; the canonical identity fields are then
+    # assigned, so a caller-supplied ``copy_id``/``repos`` cannot replace the
+    # preserved copy identity or the computed component rows.
+    document: Dict[str, Any] = dict(extra) if extra else {}
+    document["copy_id"] = copy_id
+    document["generated_at"] = _now()
+    document["repos"] = [_manifest_row(row) for row in components]
     path = root / MANIFEST_NAME
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(document, indent=2, sort_keys=False) + "\n", encoding="utf-8")
@@ -319,6 +332,12 @@ def write_manifest(
 
 def _manifest_row(row: Mapping[str, Any]) -> Dict[str, Any]:
     """One manifest row; an uninitialized repository is skipped, not given a commit."""
+    dirty = row.get("dirty", False)
+    if not isinstance(dirty, bool):
+        raise config_error(
+            "component %r has dirty=%r, not a boolean"
+            % (row.get("path"), dirty)
+        )
     commit = row.get("commit")
     entry: Dict[str, Any] = {"path": str(row["path"])}
     if commit is None:
@@ -327,7 +346,7 @@ def _manifest_row(row: Mapping[str, Any]) -> Dict[str, Any]:
         entry["skipped"] = str(row.get("skipped") or "not an initialized git work tree")
         return entry
     entry["commit"] = str(commit)
-    entry["dirty"] = bool(row.get("dirty"))
+    entry["dirty"] = dirty
     return entry
 
 
@@ -367,12 +386,27 @@ def manifest_problems(root: Path, document: Optional[Mapping[str, Any]] = None) 
         if not isinstance(row, dict) or "path" not in row or "commit" not in row:
             problems.append("a manifest row is not {path, commit, dirty}: %r" % (row,))
             continue
+        path_text = str(row["path"])
+        recorded_dirty = row.get("dirty")
+        if not isinstance(recorded_dirty, bool):
+            # Validate the flag type for every row (including frozen-copy and
+            # skipped-submodule rows) before any git comparison is skipped.
+            problems.append(
+                "the manifest's dirty field at %s is %r, not a boolean"
+                % (path_text, recorded_dirty)
+            )
         if row.get("commit") is None and not row.get("skipped"):
             problems.append(
                 "a manifest row records no commit and no skip reason: %r" % (row,)
             )
             continue
-        by_path[str(row["path"])] = row
+        if path_text in by_path:
+            problems.append(
+                "the manifest has duplicate rows for the repository at %r"
+                % (path_text,)
+            )
+            continue
+        by_path[path_text] = row
     try:
         has_git = is_git_work_tree(root)
     except Exception as exc:  # noqa: BLE001 - a broken git is a reported problem
@@ -415,13 +449,7 @@ def manifest_problems(root: Path, document: Optional[Mapping[str, Any]] = None) 
                 % (entry.get("commit"), path, row["commit"])
             )
         recorded_dirty = entry.get("dirty")
-        if not isinstance(recorded_dirty, bool):
-            # ``bool("false")`` and ``bool("0")`` are both True, which made a malformed
-            # manifest compare equal to a dirty checkout and pass the checker.
-            problems.append(
-                "the manifest's dirty field at %s is %r, not a boolean" % (path, recorded_dirty)
-            )
-        elif recorded_dirty != row["dirty"]:
+        if isinstance(recorded_dirty, bool) and recorded_dirty != row["dirty"]:
             problems.append(
                 "the manifest records dirty=%s at %s, the checkout is dirty=%s"
                 % (recorded_dirty, path, row["dirty"])

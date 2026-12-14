@@ -194,7 +194,7 @@ def load_durations(path: Path) -> Dict[str, float]:
     """
     try:
         doc = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError, TypeError):
         return {}
     out: Dict[str, float] = {}
     if isinstance(doc, dict):
@@ -242,7 +242,7 @@ def save_durations(path: Path, measured: Dict[str, Optional[float]],
         doc = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(doc, dict):
             doc = {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError, TypeError):
         doc = {}
     for name, secs in measured.items():
         if secs is None:
@@ -282,7 +282,7 @@ def save_durations(path: Path, measured: Dict[str, Optional[float]],
             encoding="utf-8",
         )
         os.replace(tmp, path)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError, TypeError):
         pass
 
 

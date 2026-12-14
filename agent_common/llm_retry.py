@@ -863,6 +863,64 @@ def _credential_query_key(name: Any) -> bool:
     )
 
 
+_PATH_ASSIGNMENT_RE = re.compile(
+    r"(?i)(?<![\w.-])"
+    r"(?:(?P<quote>[\"'])(?P<quoted>[^\"'\n]{1,80})(?P=quote)"
+    r"|(?P<key>[A-Za-z0-9_.-]{1,80}))"
+    r"(?P<sep>[ \t]*[:=][ \t]*)"
+)
+_PATH_VALUE_RE = re.compile(
+    r"""(?i)(?:(?:bearer|basic)\s+)?"""
+    r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;}{]+)"""
+)
+_PATH_AUTHORIZATION_VALUE_RE = re.compile(
+    r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\n]+)"""
+)
+
+
+def _redact_path_credentials(path: str) -> str:
+    """Scrub credential assignments embedded in a URL path.
+
+    A gateway URL such as ``https://host/v1/api_key=SECRET`` carries its secret
+    in the path; persisted base URLs (overlays and the retry proxy) must not
+    emit it verbatim.
+    """
+    text = str(path or "")
+    pieces: List[str] = []
+    position = 0
+    while True:
+        match = _PATH_ASSIGNMENT_RE.search(text, position)
+        if match is None:
+            pieces.append(text[position:])
+            return "".join(pieces)
+        pieces.append(text[position : match.end()])
+        key = match.group("quoted") or match.group("key")
+        compacted = "".join(
+            character for character in key.lower() if character.isalnum()
+        )
+        value = None
+        if compacted.endswith("authorization"):
+            value = _PATH_AUTHORIZATION_VALUE_RE.match(text, match.end())
+        elif _credential_query_key(key):
+            value = _PATH_VALUE_RE.match(text, match.end())
+        if value is not None:
+            value_text = value.group(0)
+            if value_text[:1] in ("'", '"') and value_text[-1:] == value_text[:1]:
+                value_text = "%s<redacted>%s" % (value_text[0], value_text[0])
+            else:
+                # Keep trailing quote characters that delimit a surrounding
+                # JSON/quoted string instead of consuming them.
+                trailing = ""
+                while value_text and value_text[-1] in ("'", '"'):
+                    trailing = value_text[-1] + trailing
+                    value_text = value_text[:-1]
+                value_text = "<redacted>" + trailing
+            pieces.append(value_text)
+            position = value.end()
+            continue
+        position = match.end()
+
+
 def _reject_dot_segments(path: str) -> None:
     """Reject ``.``/``..`` segments before they escape the proxy prefix.
 
@@ -997,7 +1055,7 @@ class RetryProxy:
         self._scheme = parsed.scheme
         self._host = parsed.hostname
         self._port = port
-        self._prefix = parsed.path.rstrip("/")
+        self._prefix = _redact_path_credentials(parsed.path.rstrip("/"))
         # A base URL may carry upstream parameters (for example
         # ``?api-version=2024``); every forwarded request keeps them.
         self._query = parsed.query
@@ -1395,7 +1453,7 @@ def _overlay_base_url(value: Any) -> str:
     if port is not None and not 0 < port <= 65535:
         raise ValueError("base_url has an invalid port: %d" % port)
     netloc = parsed.netloc.rsplit("@", 1)[-1]
-    path = parsed.path.rstrip("/")
+    path = _redact_path_credentials(parsed.path.rstrip("/"))
     if path.endswith("/chat/completions"):
         path = path[: -len("/chat/completions")].rstrip("/")
     # A gateway may require a non-secret query parameter; keep it (and drop

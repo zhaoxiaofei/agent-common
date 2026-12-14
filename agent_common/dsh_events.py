@@ -379,7 +379,9 @@ def classify_turn_end(event: Any) -> Optional[AgentFailure]:
         detail["status"] = status
     url = _URL_IN_TEXT.search(text)
     if url:
-        detail["url"] = _redact_url(url.group(0))
+        # Use the same free-text redactor as the message: the path can carry a
+        # credential assignment too, which the URL-only stripper left intact.
+        detail["url"] = _redact_message(url.group(0))
     if safe_text:
         detail["excerpt"] = safe_text[:400]
     return AgentFailure(

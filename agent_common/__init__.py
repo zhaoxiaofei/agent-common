@@ -15,7 +15,7 @@ resolution order for the commit is: ``AGENT_COMMON_COMMIT``, a ``COMMIT`` file
 beside this module, then a best-effort ``git rev-parse`` of the checkout.
 
 Example:
-    ``describe()["version"]`` is the released version string, e.g. ``"0.9.0"``.
+    ``describe()["version"]`` is the released version string, e.g. ``"0.9.10"``.
 
 Counterexample:
     ``describe()["commit"]`` is ``"unknown"`` in a copy that carries neither the
@@ -226,7 +226,7 @@ def describe() -> Dict[str, object]:
     the runtime that produced the artifacts.
 
     Example:
-        ``describe()`` returns ``{"name": "agent-common", "version": "0.9.0",
+        ``describe()`` returns ``{"name": "agent-common", "version": "0.9.10",
         "commit": "...", "dirty": False, "source": "git"}``.
 
     Counterexample:

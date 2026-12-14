@@ -73,9 +73,24 @@ FAIL_CLOSED_SUFFIXES = (
 )
 
 
+def _key_text(name: Any) -> str:
+    """A mapping key as text; bytes keys are decoded, not ``repr``-ed.
+
+    ``str(b"api_key")`` is ``"b'api_key'"``, whose compact spelling misses the
+    vocabulary and whose suffix is ``key'`` rather than ``_key``.  Decode
+    bytes/bytearray keys with replacement so they use the same predicate as a
+    text key.
+    """
+    if isinstance(name, (bytes, bytearray)):
+        return bytes(name).decode("utf-8", "replace")
+    return str(name or "")
+
+
 def _compact(name: Any) -> str:
     """A key reduced to lowercase alphanumerics (the vocabulary's spelling)."""
-    return "".join(character for character in str(name or "").lower() if character.isalnum())
+    return "".join(
+        character for character in _key_text(name).lower() if character.isalnum()
+    )
 
 
 def load_vocabulary(
@@ -179,7 +194,7 @@ def normalize_key(name: Any) -> str:
         ``normalize_key("max_tokens") == "max_tokens"`` — normalisation does not
         make a generation counter a credential; the suffix test decides that.
     """
-    text = str(name or "").strip().lower()
+    text = _key_text(name).strip().lower()
     for separator in ("-", " ", ".", "/"):
         text = text.replace(separator, "_")
     return text
@@ -215,7 +230,7 @@ def credential_key(
         # (that made the natural ``frozenset({"x-custom-ticket"})`` silently miss).
         vocabulary = frozenset(_compact(entry) for entry in names)
     suffix_list = CREDENTIAL_KEY_SUFFIXES if suffixes is None else tuple(suffixes)
-    text = str(name or "").strip().lower()
+    text = _key_text(name).strip().lower()
     if _compact(text) in vocabulary:
         return True
     return normalize_key(text).endswith(suffix_list)
@@ -226,14 +241,17 @@ def query_pairs(query: str) -> List[Tuple[str, str]]:
 
     ``parse_qsl`` only splits on ``&``, so a legacy ``x=1;api_key=SECRET`` query
     kept the credential inside one value and every credential predicate missed
-    it.  A malformed query yields no pairs: it is not safe to forward blindly.
+    it.  Malformed percent escapes are kept verbatim by ``parse_qsl`` (for
+    example ``a=%ZZ&b=2`` returns ``[("a", "%ZZ"), ("b", "2")]``); this helper
+    does not reject them, so a caller that needs a strict encoding check must
+    validate it separately.
 
     Example:
         ``query_pairs("a=1;b=2") == [("a", "1"), ("b", "2")]``.
 
     Counterexample:
-        A malformed percent-encoding returns ``[]`` rather than raising; the
-        caller must treat "no pairs" as "cannot inspect", not as "no secrets".
+        A malformed percent-encoding is parsed as literal text, not returned as
+        ``[]``: do not treat a non-empty pair list as proof the query is safe.
     """
     try:
         return urllib.parse.parse_qsl(

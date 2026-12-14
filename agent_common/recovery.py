@@ -132,7 +132,9 @@ _ASSIGNMENT_KEY_RE = re.compile(
     r"(?i)(?<![\w.-])"
     r"(?:(?P<quote>[\"'])(?P<quoted>[^\"'\n]{1,80})(?P=quote)"
     r"|(?P<key>[A-Za-z0-9_.-]{1,80}))"
-    r"(?P<sep>\s*[:=]\s*)"
+    # Horizontal whitespace only: a newline after an empty value must not be
+    # treated as separator whitespace that masks the next line.
+    r"(?P<sep>[ \t]*[:=][ \t]*)"
 )
 #: The scalar value that follows a credential assignment key.
 _ASSIGNMENT_VALUE_RE = re.compile(
@@ -140,17 +142,21 @@ _ASSIGNMENT_VALUE_RE = re.compile(
     r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;}{]+)"
 )
 #: An ``Authorization`` header's value is the whole credential whatever scheme follows
-#: (``Digest``, ``Negotiate``, ``AWS4-HMAC-SHA256``, ...).  The scalar rule above masked
-#: only the scheme word and left the token in the journal.
-_AUTHORIZATION_VALUE_RE = re.compile(r"[^\n]+")
+#: (``Digest``, ``Negotiate``, ``AWS4-HMAC-SHA256``, ...).  A quoted value
+#: (a JSON string or a quoted log field) is escape-aware and ends at its closing
+#: quote so trailing JSON fields survive; an unquoted header value consumes the
+#: rest of the line.
+_AUTHORIZATION_VALUE_RE = re.compile(
+    r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\n]+)"""
+)
 
 
 def _authorization_key(key: Any) -> bool:
-    """Whether a compacted key names an ``Authorization`` header."""
+    """Whether a key names an ``Authorization`` header (including suffixes)."""
     compacted = "".join(
         character for character in str(key or "").lower() if character.isalnum()
     )
-    return compacted in ("authorization", "proxyauthorization")
+    return compacted.endswith("authorization")
 _URL_RE = re.compile(
     r"(?i)(?:"
     r"(?:[A-Za-z][A-Za-z0-9+.\-]*://"
@@ -321,7 +327,13 @@ def _redact_assignment_value(value: str) -> str:
     """Mask a scalar assignment value, preserving surrounding quotes."""
     if value[:1] in ("'", '"') and value[-1:] == value[:1]:
         return "%s<redacted>%s" % (value[0], value[0])
-    return "<redacted>"
+    # An unquoted assignment inside a quoted JSON string swallowed the closing
+    # quote; keep trailing quote characters so the surrounding syntax survives.
+    trailing = ""
+    while value and value[-1] in ("'", '"'):
+        trailing = value[-1] + trailing
+        value = value[:-1]
+    return "<redacted>" + trailing
 
 
 def _redact_assignments(text: str) -> str:
@@ -350,6 +362,37 @@ def _redact_assignments(text: str) -> str:
                 pieces.append(_redact_assignment_value(value.group(0)))
                 position = value.end()
                 continue
+        position = match.end()
+
+
+#: A command-line credential flag followed by a separate argument value
+#: (``--api-key SECRET``).  ``--api-key=SECRET`` is handled by the assignment
+#: pass; the value itself is consumed by :func:`_redact_cli_flags` with the
+#: same key-aware matcher as free text so scheme-prefixed values mask fully.
+_CLI_CREDENTIAL_FLAG_RE = re.compile(
+    r"(?i)(?<![\w-])(--[A-Za-z0-9_.-]{1,80})([ \t]+)"
+)
+
+
+def _redact_cli_flags(text: str) -> str:
+    pieces: List[str] = []
+    position = 0
+    while True:
+        match = _CLI_CREDENTIAL_FLAG_RE.search(text, position)
+        if match is None:
+            pieces.append(text[position:])
+            return "".join(pieces)
+        pieces.append(text[position : match.end()])
+        key = match.group(1)[2:]
+        value = None
+        if _authorization_key(key):
+            value = _AUTHORIZATION_VALUE_RE.match(text, match.end())
+        elif _credential_key(key):
+            value = _ASSIGNMENT_VALUE_RE.match(text, match.end())
+        if value is not None:
+            pieces.append(_redact_assignment_value(value.group(0)))
+            position = value.end()
+            continue
         position = match.end()
 
 
@@ -785,7 +828,7 @@ def redact_value(
             return result
         finally:
             seen.discard(marker)
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple, set, frozenset)):
         seen = _seen if _seen is not None else set()
         marker = id(value)
         if marker in seen:
@@ -815,6 +858,10 @@ def redact_value(
             return value
         encoded = redacted.encode("utf-8", "replace")
         return bytearray(encoded) if isinstance(value, bytearray) else encoded
+    if isinstance(value, Path):
+        # ``_json_safe`` stringifies a Path later; redact the string form here
+        # so a credential-looking path value cannot bypass the scanner.
+        return redact_text(_redact_url(str(value)))
     return value
 
 
@@ -866,6 +913,7 @@ def redact_text(text: str) -> str:
         return _redact_url(match.group(0))
 
     redacted = _URL_RE.sub(_url, str(text))
+    redacted = _redact_cli_flags(redacted)
     redacted = _BEARER_RE.sub(_redact_bearer, redacted)
     return _redact_assignments(redacted)
 
@@ -1565,17 +1613,21 @@ class RecoveryJournal:
         with self._lock:
             if not self.pending:
                 return 0
-            written: List[Dict[str, Any]] = []
-            for payload in list(self.pending):
+            pending = list(self.pending)
+            written = 0
+            for payload in pending:
                 try:
                     self.directory.mkdir(parents=True, exist_ok=True)
                     self._append_line(self.events_path, payload)
-                    written.append(payload)
+                    written += 1
                 except Exception as exc:  # noqa: BLE001 - flush_audit never raises
                     self._record_audit_error("JOURNAL_FLUSH_FAILED", exc)
                     break
-            self.pending = [item for item in self.pending if item not in written]
-            return len(written)
+            # Drop exactly the prefix that was written; filtering by dict
+            # equality removed duplicate pending records that were never
+            # written.
+            self.pending = pending[written:]
+            return written
 
     def finalize(
         self,
@@ -2639,11 +2691,20 @@ def render_run_markdown(
     ]
     if status_detail:
         lines.append("Status detail: %s" % _inline_code(_one_line(status_detail)))
+    safe_started = (
+        _one_line(redact_text(started_at)) if started_at else "not recorded"
+    )
+    safe_finished = (
+        _one_line(redact_text(finished_at)) if finished_at else "not recorded"
+    )
+    safe_command = _inline_code(
+        _one_line(redact_text(command or "not recorded"))
+    )
     lines = lines + [
         "",
-        "- Started: %s" % (started_at or "not recorded"),
-        "- Finished: %s" % (finished_at or "not recorded"),
-        "- Command: %s" % _inline_code(_one_line(command or "not recorded")),
+        "- Started: %s" % safe_started,
+        "- Finished: %s" % safe_finished,
+        "- Command: %s" % safe_command,
     ]
     config = _json_safe(redact_value(dict(configuration or {})))
     if config:
@@ -2743,6 +2804,9 @@ __all__ = [
     "fail_tier_help",
     "diagnostic_code",
     "format_diagnostic",
+    "normalize_status",
+    "review_required",
+    "audit_gaps",
     "redact_value",
     "redact_text",
     "Diagnostic",

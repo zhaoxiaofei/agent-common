@@ -210,9 +210,14 @@ def overlay_catalog(
                 # A list/dict provider used to become its repr and reach the
                 # generated patch as a bogus provider id.  The catalog is the
                 # routing source of truth, so reject it on reload.
-                if not isinstance(provider, str) or not provider.strip():
+                if (
+                    not isinstance(provider, str)
+                    or not provider.strip()
+                    or provider != provider.strip()
+                ):
                     raise config_error(
-                        "model %r: provider %r must be a non-empty string in %s"
+                        "model %r: provider %r must be a non-empty string "
+                        "without surrounding whitespace in %s"
                         % (name, provider, path)
                     )
                 update["dsh_provider"] = provider
@@ -249,9 +254,14 @@ def overlay_catalog(
                 key_env = facts["api_key_env"]
                 # 123 used to become the environment variable name "123";
                 # a non-string key env cannot name a usable credential source.
-                if not isinstance(key_env, str) or not key_env.strip():
+                if (
+                    not isinstance(key_env, str)
+                    or not key_env.strip()
+                    or key_env != key_env.strip()
+                ):
                     raise config_error(
-                        "model %r: api_key_env %r must be a non-empty string in %s"
+                        "model %r: api_key_env %r must be a non-empty string "
+                        "without surrounding whitespace in %s"
                         % (name, key_env, path)
                     )
                 update["api_key_env"] = key_env

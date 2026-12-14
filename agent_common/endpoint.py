@@ -54,7 +54,14 @@ def _textual_authority(text: str) -> str:
         rest = rest[2:]
     rest = rest.lstrip("/")
     authority = rest.split("/", 1)[0]
-    if "@" not in authority and "/" in rest:
+    if "@" in authority:
+        return authority
+    # Only a malformed authority (empty, or a stray scheme prefix such as
+    # ``http:`` from ``http:/user@host/v1``) spills its userinfo into the next
+    # segment.  A normal authority followed by a path containing ``@`` is a
+    # path character, not userinfo.
+    scheme_prefix = re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*:$", authority)
+    if "/" in rest and (not authority or scheme_prefix is not None):
         tail = rest.split("/", 1)[1]
         segment = tail.split("/", 1)[0]
         if "@" in segment:
@@ -89,9 +96,16 @@ def _safe_endpoint_text(text: str) -> str:
     authority, separator, tail = rest.partition("/")
     if "@" in authority:
         authority = authority.rsplit("@", 1)[-1]
-    elif "@" in tail.split("/", 1)[0]:
-        segment, next_separator, remainder = tail.partition("/")
-        tail = segment.rsplit("@", 1)[-1] + next_separator + remainder
+    else:
+        scheme_prefix = re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*:$", authority)
+        if "@" in tail.split("/", 1)[0] and (
+            not authority or scheme_prefix is not None
+        ):
+            segment, next_separator, remainder = tail.partition("/")
+            tail = segment.rsplit("@", 1)[-1] + next_separator + remainder
+    # The path is part of the persisted patch/argv/record too: a credential
+    # assignment such as ``/v1/api_key=SECRET`` must be scrubbed there as well.
+    tail = _redact_free_text_credentials(tail)
     return prefix + authority + separator + tail
 
 def _textual_userinfo_is_credential(text: str) -> bool:
@@ -167,10 +181,10 @@ def _textual_endpoint_secret(text: str) -> str:
         userinfo = authority.rsplit("@", 1)[0]
         _user, separator, password = userinfo.partition(":")
         if separator:
-            return password
+            return urllib.parse.unquote(password)
         # A username-only userinfo is the credential (for example a gateway
         # bearer token written as ``https://TOKEN@host/v1``).
-        return userinfo
+        return urllib.parse.unquote(userinfo)
     if query:
         for key, value in _query_pairs(query):
             if _secret_query_key(key):
@@ -188,7 +202,9 @@ _FREE_TEXT_ASSIGNMENT_RE = re.compile(
     r"(?i)(?<![\w.-])"
     r"(?:(?P<quote>[\"'])(?P<quoted>[^\"'\n]{1,80})(?P=quote)"
     r"|(?P<key>[A-Za-z0-9_.-]{1,80}))"
-    r"(?P<sep>\s*[:=]\s*)"
+    # Horizontal whitespace only: a separator must not swallow a newline and
+    # let an empty value mask the next line's ordinary text.
+    r"(?P<sep>[ \t]*[:=][ \t]*)"
 )
 
 #: The scalar value that follows a free-text assignment key.
@@ -198,17 +214,21 @@ _FREE_TEXT_VALUE_RE = re.compile(
 )
 
 #: An ``Authorization`` header's value is the whole credential regardless of scheme
-#: (``Digest``, ``Negotiate``, ``AWS4-HMAC-SHA256``, ...).  The one-scalar value rule
-#: above masked only the scheme word and left the token; consume the rest of the line.
-_AUTHORIZATION_VALUE_RE = re.compile(r"[^\n]+")
+#: (``Digest``, ``Negotiate``, ``AWS4-HMAC-SHA256``, ...).  A quoted value
+#: (a JSON string or a quoted log field) is escape-aware and consumed up to its
+#: closing quote so trailing fields and JSON syntax survive; an unquoted header
+#: value consumes the rest of the line.
+_AUTHORIZATION_VALUE_RE = re.compile(
+    r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\n]+)"""
+)
 
 
 def _authorization_key(key: str) -> bool:
-    """Whether a compacted key names an ``Authorization`` header."""
+    """Whether a key names an ``Authorization`` header (including suffixes)."""
     compacted = "".join(
         character for character in str(key or "").lower() if character.isalnum()
     )
-    return compacted in ("authorization", "proxyauthorization")
+    return compacted.endswith("authorization")
 
 def _redact_free_text_credentials(text: str) -> str:
     """Mask credential assignments in a free-text model id or message.
@@ -242,7 +262,14 @@ def _redact_free_text_credentials(text: str) -> str:
                 ):
                     value_text = "%s<redacted>%s" % (value_text[0], value_text[0])
                 else:
-                    value_text = "<redacted>"
+                    # An unquoted assignment inside a quoted JSON string
+                    # swallowed the closing quote; keep trailing quotes so the
+                    # surrounding syntax survives.
+                    trailing = ""
+                    while value_text and value_text[-1] in ("'", '"'):
+                        trailing = value_text[-1] + trailing
+                        value_text = value_text[:-1]
+                    value_text = "<redacted>" + trailing
                 pieces.append(value_text)
                 position = value.end()
                 continue
@@ -324,6 +351,9 @@ def split_endpoint_credentials(url: str) -> Tuple[str, str]:
         # credential.
         _user, separator, password = userinfo.partition(":")
         secret = password if separator else userinfo
+        # Userinfo is percent-encoded in a URL; the live request needs the
+        # decoded credential value.
+        secret = urllib.parse.unquote(secret)
         netloc = host
     kept: list[Tuple[str, str]] = []
     if parsed.query:
@@ -351,9 +381,10 @@ def split_endpoint_credentials(url: str) -> Tuple[str, str]:
             kept_fragment.append((key, value))
         if dropped:
             fragment = urllib.parse.urlencode(kept_fragment) if kept_fragment else ""
+    path = _redact_free_text_credentials(parsed.path)
     return (
         urllib.parse.urlunsplit(
-            (parsed.scheme, netloc, parsed.path, query, fragment)
+            (parsed.scheme, netloc, path, query, fragment)
         ),
         secret,
     )
@@ -447,7 +478,8 @@ def redact_endpoint_url(url: str) -> str:
         # userinfo/query credentials; the textual fallback removes them.
         return _safe_endpoint_text(text)
     netloc = parsed.netloc.rsplit("@", 1)[-1]
-    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    path = _redact_free_text_credentials(parsed.path)
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, path, "", ""))
 
 def endpoint_base(url: str) -> str:
     """The provider base URL for a chat-completions endpoint.
@@ -511,6 +543,7 @@ def endpoint_base(url: str) -> str:
         # A path such as /v1//chat/completions leaves the separator slash
         # behind; a base ending in "/" makes DSH request //chat/completions.
         path = path.rstrip("/")
+    path = _redact_free_text_credentials(path)
     netloc = parsed.netloc.rsplit("@", 1)[-1]
     return urllib.parse.urlunsplit((parsed.scheme, netloc, path, "", ""))
 

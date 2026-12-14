@@ -30,7 +30,7 @@ the JSON-safe identity every consumer is expected to write into its run record;
 import agent_common
 
 record = agent_common.describe()
-# {"name": "agent-common", "version": "0.9.1", "commit": "...",
+# {"name": "agent-common", "version": "0.9.10", "commit": "...",
 #  "dirty": False, "source": "git"}
 ```
 

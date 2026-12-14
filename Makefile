@@ -22,6 +22,11 @@ PYTHON ?= python3
 # ``make clean`` too and leaked one directory per make invocation.
 TEST_TMPDIR ?=
 
+# Shell-quote the raw make value as one single-quoted word.  ``$(value ...)``
+# keeps ``$``, backticks and double quotes from being expanded by make, and
+# every embedded single quote is closed/escaped/reopened for the shell.
+TEST_TMPDIR_QUOTED = '$(subst ','\'',$(value TEST_TMPDIR))'
+
 .PHONY: check checks test check-copies sync-check version clean
 
 check: checks test version
@@ -34,7 +39,7 @@ checks:
 	@$(PYTHON) check_repo_commits.py
 
 test:
-	@scratch="$(TEST_TMPDIR)"; \
+	@scratch=$(TEST_TMPDIR_QUOTED); \
 	if [ -z "$$scratch" ]; then \
 		scratch=$$(TMPDIR=/tmp mktemp -d 2>/dev/null); \
 		if [ -z "$$scratch" ]; then \

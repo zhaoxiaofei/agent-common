@@ -291,7 +291,9 @@ def main() -> int:
         for field in ("api_key_env", "provider"):
             value = entry.get(field)
             if value is not None and (
-                not isinstance(value, str) or not value.strip()
+                not isinstance(value, str)
+                or not value.strip()
+                or value != value.strip()
             ):
                 problems.append("%s: bad %s %r" % (model_id, field, value))
         level = entry.get("default_reasoning_level")

@@ -52,15 +52,35 @@ def is_run_named(path: Path) -> bool:
     return bool(_RUN_NAME.match(path.name))
 
 
+#: Run/scratch trees whose copied test files are never part of the maintained
+#: suite (the same names conftest.py prunes from pytest collection).
+_RUN_DIRS = frozenset({"debug_runs", "tmp", ".tmp", "results", "logs", ".git", "__pycache__"})
+
+
+def _test_modules(directory: Path) -> list:
+    """Every ``test_*.py`` below ``directory``, excluding run/scratch trees."""
+    directory = Path(directory)
+    modules = []
+    for path in sorted(directory.rglob("test_*.py")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(directory)
+        if any(part in _RUN_DIRS for part in relative.parts[:-1]):
+            continue
+        modules.append(path)
+    return modules
+
+
 def measure(tests_dir: Path = TESTS) -> dict:
     """Count the suite's modules, cases and lines.
 
-    Example: ``measure()["modules"]`` is the number of ``tests/test_*.py``.
+    Example: ``measure()["modules"]`` is the number of ``tests/test_*.py``
+    modules (recursively below ``tests_dir``).
 
     Counterexample: a module that fails to parse is counted as a module but its
     cases are not guessed; the count only reflects valid Python.
     """
-    modules = sorted(p for p in tests_dir.glob("test_*.py") if p.is_file())
+    modules = _test_modules(tests_dir)
     cases = 0
     lines = 0
     for path in modules:
@@ -78,17 +98,32 @@ def measure(tests_dir: Path = TESTS) -> dict:
 
 
 def unexpected_run_modules(tests_dir: Path = TESTS) -> list:
-    """The run-named modules that are not part of the frozen history."""
-    return [
-        p.name
-        for p in sorted(tests_dir.glob("test_*.py"))
-        if is_run_named(p) and p.name not in HISTORICAL_RUN_MODULES
-    ]
+    """The run-named modules below ``tests_dir`` outside the frozen history.
+
+    Nested modules are reported as paths relative to ``tests_dir`` so a new
+    ``tests/sub/test_fix_bugs_verified_20270101.py`` cannot hide from the guard.
+    """
+    tests_dir = Path(tests_dir)
+    unexpected = []
+    for path in _test_modules(tests_dir):
+        if not is_run_named(path):
+            continue
+        relative = path.relative_to(tests_dir).as_posix()
+        if relative not in HISTORICAL_RUN_MODULES:
+            unexpected.append(relative)
+    return unexpected
 
 
 def root_level_tests(root: Path = ROOT) -> list:
-    """Test modules at the repo root; the suite lives in ``tests/``."""
-    return [p.name for p in sorted(root.glob("test_*.py")) if p.is_file()]
+    """Test modules anywhere outside ``tests/`` (the suite lives in ``tests/``)."""
+    root = Path(root)
+    stray = []
+    for path in _test_modules(root):
+        relative = path.relative_to(root)
+        if relative.parts and relative.parts[0] == "tests":
+            continue
+        stray.append(relative.as_posix())
+    return stray
 
 
 def main() -> int:

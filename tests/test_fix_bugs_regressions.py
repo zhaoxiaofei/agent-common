@@ -21,7 +21,18 @@ from unittest import mock
 import check_cross_repo_consistency
 import check_llm_policy
 import check_model_catalog
-from agent_common import chat, dsh_events, llm_retry, model_runtime
+from agent_common import (
+    catalog,
+    chat,
+    components,
+    dsh_events,
+    endpoint,
+    llm_retry,
+    model_runtime,
+    recovery,
+    redaction,
+    testperf,
+)
 
 
 def _real_digest(path):
@@ -717,6 +728,561 @@ class CheckerRegressionTests(_CheckerCase):
         self.assertNotIn("carry the same constants", doc)
         self.assertIn("shared model runtime", doc)
         self.assertIn("DEFAULT_POLICY", doc)
+
+
+class SecretShapeRegressionTests(unittest.TestCase):
+    """F01/F03/F10: Authorization value boundaries and empty assignments."""
+
+    def test_authorization_redaction_preserves_json_fields(self):
+        payload = '{"Authorization": "Digest SECRET", "status": 200}'
+        for name, redactor in (
+            ("recovery", recovery.redact_text),
+            ("endpoint", endpoint._redact_free_text_credentials),
+        ):
+            with self.subTest(redactor=name):
+                redacted = redactor(payload)
+                self.assertNotIn("SECRET", redacted)
+                self.assertEqual(
+                    json.loads(redacted),
+                    {"Authorization": "<redacted>", "status": 200},
+                )
+
+    def test_authorization_suffix_keys_mask_the_whole_scheme_value(self):
+        for key in ("X-Authorization", "My-Authorization", "proxyAuthorization"):
+            text = "%s: Digest SECRET" % key
+            with self.subTest(key=key):
+                for redactor in (
+                    recovery.redact_text,
+                    endpoint._redact_free_text_credentials,
+                ):
+                    redacted = redactor(text)
+                    self.assertNotIn("SECRET", redacted)
+                    self.assertIn("<redacted>", redacted)
+
+    def test_empty_credential_assignment_does_not_mask_the_next_line(self):
+        cases = ("api_key=\nNOTSECRET", "Authorization:\nNOTSECRET")
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertIn("NOTSECRET", recovery.redact_text(text))
+                self.assertIn("NOTSECRET", endpoint._redact_free_text_credentials(text))
+
+    def test_authorization_escaped_quotes_in_json_are_fully_masked(self):
+        payload = r'{"Authorization": "Digest \"SECRET\"", "status": 200}'
+        for name, redactor in (
+            ("recovery", recovery.redact_text),
+            ("endpoint", endpoint._redact_free_text_credentials),
+        ):
+            with self.subTest(redactor=name):
+                redacted = redactor(payload)
+                self.assertNotIn("SECRET", redacted)
+                self.assertEqual(
+                    json.loads(redacted),
+                    {"Authorization": "<redacted>", "status": 200},
+                )
+        header = 'Authorization: Digest username="u", response="SECRET"'
+        for redactor in (
+            recovery.redact_text,
+            endpoint._redact_free_text_credentials,
+        ):
+            self.assertNotIn("SECRET", redactor(header))
+
+    def test_credential_assignment_inside_trailing_json_string_keeps_valid_json(self):
+        payload = '{"Authorization": "Digest SECRET", "other": "api_key=OTHER"}'
+        for name, redactor in (
+            ("recovery", recovery.redact_text),
+            ("endpoint", endpoint._redact_free_text_credentials),
+        ):
+            with self.subTest(redactor=name):
+                redacted = redactor(payload)
+                self.assertNotIn("SECRET", redacted)
+                self.assertNotIn("OTHER", redacted)
+                parsed = json.loads(redacted)
+                self.assertEqual(parsed["Authorization"], "<redacted>")
+                self.assertIn("<redacted>", parsed["other"])
+
+
+class EndpointPathCredentialRegressionTests(unittest.TestCase):
+    """F16/F17/F18: path credentials, percent-encoded userinfo, scheme-relative @."""
+
+    URL = "https://host/v1/api_key=SECRET"
+
+    def test_path_credentials_are_scrubbed_from_every_persisted_base(self):
+        self.assertNotIn("SECRET", endpoint.redact_endpoint_url(self.URL))
+        self.assertNotIn("SECRET", endpoint.endpoint_base(self.URL))
+        safe, _secret = endpoint.split_endpoint_credentials(self.URL)
+        self.assertNotIn("SECRET", safe)
+        selection = model_runtime.resolve_agent_selection(
+            harness="dsh", model=self.URL
+        )
+        self.assertNotIn("SECRET", model_runtime.dsh_patch_text(selection))
+        self.assertNotIn("SECRET", json.dumps(selection.to_record()))
+        overlay = llm_retry.dots_dsh_overlay(
+            model="m", base_url=self.URL, context_window=100, max_tokens=10
+        )
+        self.assertNotIn("SECRET", overlay)
+        proxy = llm_retry.RetryProxy(self.URL)
+        self.assertNotIn("SECRET", proxy.upstream_base)
+        self.assertNotIn("SECRET", proxy.start())
+        proxy.stop()
+
+    def test_catalog_base_url_path_credential_is_scrubbed(self):
+        base = json.loads(
+            (Path(__file__).resolve().parents[1] / "agent_common" / "model_catalog.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        for entry in base["models"]:
+            if entry["id"] == "dots3-note-prev":
+                entry["base_url"] = self.URL
+        mapping = {
+            "qwen38-27b": "qwen3.8-27b",
+            "dots3-note-preview": "dots3-note-prev",
+            "deepseek-flash": "deepseek-flash",
+            "gpt-sol": "gpt-6.1-sol",
+            "claude-opus": "claude-opus-5-5",
+        }
+        table = {
+            key: {"id": value, "context_window": 1, "max_tokens": 1}
+            for key, value in mapping.items()
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model_catalog.json"
+            path.write_text(json.dumps(base), encoding="utf-8")
+            catalog.overlay_catalog(table, path, missing_is_fatal=True)
+        self.assertNotIn(
+            "SECRET", json.dumps(table["dots3-note-preview"])
+        )
+
+    def test_llm_retry_path_redactor_masks_multi_token_credentials(self):
+        for path, base in (
+            (
+                "/v1/proxyAuthorization=Digest SECRET",
+                "https://host/v1/proxyAuthorization=Digest SECRET",
+            ),
+            (
+                "/v1/api_key=Bearer SECRET",
+                "https://host/v1/api_key=Bearer SECRET",
+            ),
+        ):
+            with self.subTest(base=base):
+                self.assertNotIn(
+                    "SECRET", llm_retry._redact_path_credentials(path)
+                )
+                proxy = llm_retry.RetryProxy(base)
+                self.assertNotIn("SECRET", proxy.upstream_base)
+                overlay = llm_retry.dots_dsh_overlay(
+                    model="m",
+                    base_url=base,
+                    context_window=100,
+                    max_tokens=10,
+                )
+                self.assertNotIn("SECRET", overlay)
+
+    def test_percent_encoded_userinfo_is_decoded(self):
+        safe, secret = endpoint.split_endpoint_credentials(
+            "https://user:p%40ss@host/v1"
+        )
+        self.assertEqual(safe, "https://host/v1")
+        self.assertEqual(secret, "p@ss")
+
+    def test_at_sign_in_scheme_relative_path_is_not_userinfo(self):
+        value = "//host/user@example/v1"
+        self.assertEqual(endpoint.endpoint_credentials(value), "")
+        self.assertEqual(
+            endpoint.split_endpoint_credentials(value), (value, "")
+        )
+        self.assertEqual(endpoint.redact_endpoint_url(value), value)
+
+
+class PredicateRegressionTests(unittest.TestCase):
+    """F08/F43/F46: camel authorization, bytes keys, query_pairs docs."""
+
+    def test_camel_proxy_authorization_is_a_credential_everywhere(self):
+        self.assertTrue(redaction.credential_key("proxyAuthorization"))
+        self.assertTrue(model_runtime._credential_key("proxyAuthorization"))
+        self.assertTrue(llm_retry._credential_query_key("proxyAuthorization"))
+        url = "https://host/v1?proxyAuthorization=SECRET"
+        self.assertTrue(endpoint.endpoint_credentials(url))
+        safe, secret = endpoint.split_endpoint_credentials(url)
+        self.assertNotIn("SECRET", safe)
+        self.assertEqual(secret, "SECRET")
+        self.assertTrue(redaction.query_carries_credential("proxyAuthorization=SECRET"))
+        rendered = model_runtime.redact_prep_object(
+            {"name": "proxyAuthorization", "value": "Digest SECRET"}
+        )
+        self.assertNotIn("SECRET", json.dumps(rendered))
+
+    def test_bytes_credential_keys_are_recognised(self):
+        self.assertTrue(redaction.credential_key(b"api_key"))
+        self.assertTrue(model_runtime._credential_key(b"api_key"))
+        selection = model_runtime.AgentSelection(
+            harness="dsh", model="qwen38-27b", prep_json={b"api_key": "sk-live"}
+        )
+        self.assertNotIn("sk-live", repr(selection))
+
+    def test_query_pairs_doc_matches_malformed_escaping(self):
+        self.assertEqual(
+            redaction.query_pairs("a=%ZZ&b=2"), [("a", "%ZZ"), ("b", "2")]
+        )
+        doc = redaction.query_pairs.__doc__ or ""
+        self.assertIn("%ZZ", doc)
+
+
+class RecoveryRegressionTests(unittest.TestCase):
+    """F12/F25/F26/F41: set/Path redaction, pending duplicates, report fields."""
+
+    def test_sets_and_paths_are_redacted_before_json_safe(self):
+        value = recovery._json_safe(
+            recovery.redact_value(
+                {"items": {"api_key=SECRET"}, "path": Path("/tmp/api_key=SECRET")}
+            )
+        )
+        self.assertNotIn("SECRET", json.dumps(value))
+
+    def test_duplicate_pending_records_survive_a_partial_flush(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = recovery.RecoveryJournal(Path(directory) / "rec", "r")
+            journal.start()
+            real = journal._append_line
+            with mock.patch.object(journal, "_append_line", side_effect=OSError("down")):
+                journal.append({"message": "dup"})
+                journal.append({"message": "dup"})
+            calls = {"n": 0}
+
+            def flaky(path, payload):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("second failed")
+                return real(path, payload)
+
+            with mock.patch.object(journal, "_append_line", side_effect=flaky):
+                self.assertEqual(journal.flush_pending(), 1)
+            self.assertEqual(len(journal.pending), 1)
+            self.assertEqual(len(journal.records()), 1)
+
+    def test_render_run_markdown_redacts_command_and_timestamps(self):
+        rendered = recovery.render_run_markdown(
+            "run-1",
+            status="completed",
+            records=[],
+            started_at="api_key=START",
+            finished_at="token=FINISH",
+            command="run --api-key SECRET api_key=OTHER",
+        )
+        for secret in ("START", "FINISH", "SECRET", "OTHER"):
+            self.assertNotIn(secret, rendered)
+
+    def test_cli_credential_flags_mask_scheme_and_token(self):
+        for command in (
+            "run --authorization Digest SECRET",
+            "run --authorization Negotiate SECRET",
+            "run --token Bearer SECRET",
+            "run --api-key SECRET",
+        ):
+            with self.subTest(command=command):
+                redacted = recovery.redact_text(command)
+                self.assertNotIn("SECRET", redacted)
+                self.assertIn("<redacted>", redacted)
+        rendered = recovery.render_run_markdown(
+            "run-1",
+            status="completed",
+            records=[],
+            command="run --authorization Digest SECRET",
+        )
+        self.assertNotIn("SECRET", rendered)
+
+    def test_documented_recovery_helpers_are_exported(self):
+        for name in ("normalize_status", "review_required", "audit_gaps"):
+            self.assertIn(name, recovery.__all__)
+
+
+class ComponentRegressionTests(unittest.TestCase):
+    """F04/F19/F20/F21/F23/F39/F40: manifest validation and parsing."""
+
+    @staticmethod
+    def _git(path, *args):
+        return subprocess.run(
+            [
+                "git",
+                "-C",
+                str(path),
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                *args,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+    def _repo(self, directory):
+        root = Path(directory) / "repo"
+        root.mkdir()
+        self._git(root, "init", "-q")
+        (root / "a.txt").write_text("a\n")
+        self._git(root, "add", ".")
+        self._git(root, "commit", "-q", "-m", "first")
+        return root
+
+    def test_frozen_and_skipped_rows_validate_dirty_type(self):
+        with tempfile.TemporaryDirectory() as directory:
+            frozen = Path(directory)
+            document = {
+                "copy_id": "c",
+                "repos": [
+                    {"path": ".", "commit": "a", "dirty": "false"},
+                    {"path": "sub", "commit": None, "dirty": 0, "skipped": "x"},
+                ],
+            }
+            problems = components.manifest_problems(frozen, document)
+        self.assertGreaterEqual(
+            sum("not a boolean" in problem for problem in problems), 2
+        )
+
+    def test_duplicate_path_rows_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = self._repo(directory)
+            commit = self._git(root, "rev-parse", "HEAD").strip()
+            document = {
+                "copy_id": "c",
+                "repos": [
+                    {"path": ".", "commit": "0" * 40, "dirty": False},
+                    {"path": ".", "commit": commit, "dirty": False},
+                ],
+            }
+            problems = components.manifest_problems(root, document)
+        self.assertTrue(any("duplicate" in problem for problem in problems), problems)
+
+    def test_nested_tracked_manifest_modification_is_dirty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            self._git(root, "init", "-q")
+            (root / "sub").mkdir()
+            (root / "sub" / "repo-commits.json").write_text("one\n")
+            (root / "a.txt").write_text("a\n")
+            self._git(root, "add", ".")
+            self._git(root, "commit", "-q", "-m", "first")
+            (root / "sub" / "repo-commits.json").write_text("TWO\n")
+            rows = components.collect_components(root)
+        self.assertTrue(rows[0]["dirty"])
+
+    def test_parenthesized_deinitialized_submodule_path_is_kept(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            inner = base / "inner"
+            inner.mkdir()
+            self._git(inner, "init", "-q")
+            (inner / "b.txt").write_text("b\n")
+            self._git(inner, "add", ".")
+            self._git(inner, "commit", "-q", "-m", "inner")
+            root = base / "repo"
+            root.mkdir()
+            self._git(root, "init", "-q")
+            (root / "a.txt").write_text("a\n")
+            self._git(root, "add", ".")
+            self._git(root, "commit", "-q", "-m", "outer")
+            self._git(
+                root,
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                str(inner),
+                "sub (v1)",
+            )
+            self._git(root, "commit", "-q", "-m", "add submodule")
+            self._git(root, "submodule", "deinit", "-q", "-f", "sub (v1)")
+            self.assertEqual(components._repos(root), [".", "sub (v1)"])
+
+    def test_extra_cannot_override_canonical_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            document = components.write_manifest(
+                root,
+                [],
+                extra={
+                    "copy_id": "attacker",
+                    "repos": [{"path": ".", "commit": "x", "dirty": False}],
+                    "meta": 1,
+                },
+            )
+            self.assertNotEqual(document["copy_id"], "attacker")
+            self.assertEqual(document["repos"], [])
+            self.assertEqual(document["meta"], 1)
+            self.assertEqual(components.read_manifest(root)["copy_id"], document["copy_id"])
+
+    def test_manifest_row_rejects_non_boolean_dirty(self):
+        with self.assertRaises(Exception):
+            components._manifest_row({"path": ".", "commit": "a", "dirty": "false"})
+
+    def test_deep_manifest_json_is_a_controlled_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "repo-commits.json"
+            depth = 100000
+            path.write_text('{"a":' * depth + "1" + "}" * depth)
+            with self.assertRaises(Exception) as caught:
+                components.read_manifest(Path(directory))
+            self.assertNotIsInstance(caught.exception, RecursionError)
+            with self.assertRaises(Exception):
+                components.write_manifest(Path(directory), [])
+
+
+class UtilsAndDocsRegressionTests(unittest.TestCase):
+    """F09/F27/F28/F32/F33/F35/F36/F38: utilities, guards and docs."""
+
+    def test_deep_duration_cache_is_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "deep.json"
+            depth = 100000
+            path.write_text('{"a":' * depth + "1" + "}" * depth)
+            self.assertEqual(testperf.load_durations(path), {})
+            testperf.save_durations(path, {"a": 1.0})
+
+    def test_nested_test_modules_are_detected(self):
+        import check_test_growth
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "sub").mkdir()
+            (root / "sub" / "test_new.py").write_text("")
+            (root / "tests" / "sub").mkdir(parents=True)
+            (
+                root / "tests" / "sub" / "test_fix_bugs_verified_20270101.py"
+            ).write_text("")
+            self.assertEqual(
+                check_test_growth.root_level_tests(root), ["sub/test_new.py"]
+            )
+            self.assertEqual(
+                check_test_growth.unexpected_run_modules(root / "tests"),
+                ["sub/test_fix_bugs_verified_20270101.py"],
+            )
+
+    def test_make_scratch_path_preserves_shell_metacharacters(self):
+        make = shutil.which("make")
+        true = shutil.which("true")
+        if make is None or true is None:
+            self.skipTest("make/true not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            weird = Path(directory) / "weird $HOME `true` \"dq\" 'sq'"
+            env = dict(os.environ)
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            completed = subprocess.run(
+                [
+                    make,
+                    "test",
+                    "PYTHON=%s" % true,
+                    "TEST_TMPDIR=%s" % weird,
+                ],
+                cwd=str(Path(__file__).resolve().parents[1]),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertTrue(weird.is_dir())
+
+    def test_documented_version_examples_match_version(self):
+        root = Path(__file__).resolve().parents[1]
+        version = (root / "agent_common" / "VERSION").read_text(encoding="utf-8").strip()
+        api = (root / "API.md").read_text(encoding="utf-8")
+        init = (root / "agent_common" / "__init__.py").read_text(encoding="utf-8")
+        self.assertIn('"version": "%s"' % version, api)
+        self.assertIn('"%s"' % version, init)
+        self.assertNotIn('"version": "0.9.1"', api)
+        self.assertNotIn('"version": "0.9.0"', init)
+
+    def test_readme_mentions_release_copy_hashing(self):
+        root = Path(__file__).resolve().parents[1]
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("not a property a script needs to hash", readme)
+        self.assertIn("sync-check", readme)
+        self.assertIn("--copies", readme)
+
+    def test_claude_model_arg_rejects_cross_family_raw_model(self):
+        selection = model_runtime.resolve_agent_selection(
+            harness="dsh", model="qwen38-27b"
+        )
+        with self.assertRaises(model_runtime.ConfigError):
+            model_runtime.claude_model_arg(selection, raw_model="gpt-6.1-sol")
+
+    def test_selection_problem_validates_raw_model_without_a_selection_model(self):
+        selection = model_runtime.AgentSelection(harness="dsh", model=None)
+        with mock.patch.object(
+            model_runtime, "_endpoint_catalog", return_value=[{"id": "a"}, {"id": "b"}]
+        ):
+            problem = model_runtime.selection_problem(
+                selection, raw_model="https://user:pw@host/v1"
+            )
+        self.assertIn("pass --agent-model-name", problem)
+        self.assertNotEqual(
+            model_runtime.selection_problem(selection, raw_model="no-such"), ""
+        )
+
+    def test_selection_problem_accepts_default_sentinel_raw_model(self):
+        selection = model_runtime.AgentSelection(harness="dsh", model=None)
+        self.assertEqual(
+            model_runtime.agent_model_choice("default"), model_runtime.MODEL_DEFAULT
+        )
+        self.assertEqual(
+            model_runtime.selection_problem(selection, raw_model="default"), ""
+        )
+
+    def test_overlay_rejects_whitespace_padded_provider_fields(self):
+        base = json.loads(
+            (Path(__file__).resolve().parents[1] / "agent_common" / "model_catalog.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        mapping = {
+            "qwen38-27b": "qwen3.8-27b",
+            "dots3-note-preview": "dots3-note-prev",
+            "deepseek-flash": "deepseek-flash",
+            "gpt-sol": "gpt-6.1-sol",
+            "claude-opus": "claude-opus-5-5",
+        }
+        for field, value in (
+            ("provider", " dots "),
+            ("api_key_env", " DOTS_API_KEY "),
+        ):
+            document = json.loads(json.dumps(base))
+            for entry in document["models"]:
+                if entry["id"] == "dots3-note-prev":
+                    entry[field] = value
+            table = {
+                key: {"id": ident, "context_window": 1, "max_tokens": 1}
+                for key, ident in mapping.items()
+            }
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "model_catalog.json"
+                path.write_text(json.dumps(document), encoding="utf-8")
+                with self.assertRaises(Exception):
+                    catalog.overlay_catalog(table, path, missing_is_fatal=True)
+
+
+class DshEventPathCredentialRegressionTests(unittest.TestCase):
+    """F15: detail["url"] uses the same free-text credential redactor."""
+
+    def test_url_path_credential_is_redacted_in_record_and_one_line(self):
+        failure = dsh_events.classify_turn_end(
+            {
+                "type": "turn_end",
+                "reason": {
+                    "kind": "error",
+                    "error": {
+                        "message": "transport failed for "
+                        "https://host/v1/api_key=SECRET"
+                    },
+                },
+            }
+        )
+        record = failure.as_record()
+        self.assertNotIn("SECRET", record["url"])
+        self.assertNotIn("SECRET", failure.one_line())
 
 
 if __name__ == "__main__":

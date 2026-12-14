@@ -8,6 +8,7 @@ commit that never contained this code.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -21,6 +22,51 @@ from agent_common import describe
 
 REPO = Path(__file__).resolve().parents[1]
 PACKAGE = REPO / "agent_common"
+
+
+@contextlib.contextmanager
+def _nested_copy():
+    """A copy of the package nested inside a synthetic outer git work tree.
+
+    The scratch directory is a normal temporary directory (honouring the
+    configured TMPDIR/TEST_TMPDIR), never ``REPO/.tmp`` inside the checkout.
+    """
+    with tempfile.TemporaryDirectory() as directory:
+        outer = Path(directory) / "outer"
+        outer.mkdir()
+        subprocess.run(
+            ["git", "-C", str(outer), "init", "-q"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        # The outer work tree must have a real HEAD commit; otherwise a
+        # regression that attributes the enclosing repository to this copy
+        # would still answer "unknown" and the negative test would pass.
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(outer),
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "init",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        package = outer / "nested" / "agent_common"
+        package.mkdir(parents=True)
+        for name in ("__init__.py", "VERSION"):
+            shutil.copy2(PACKAGE / name, package / name)
+        yield directory, package
 
 #: Identity overrides a caller (or CI) may have exported.  The negative cases below
 #: assert an unknown commit, so they must run without the parent's override: a test
@@ -49,15 +95,22 @@ class DescribeTests(unittest.TestCase):
             record["source"], {"env", "file", "git", "unknown"}
         )
 
+    def test_the_nested_copy_fixture_has_a_committed_outer_work_tree(self):
+        """The negative identity test needs an outer HEAD it could falsely claim."""
+        with _nested_copy() as (_directory, package):
+            outer = package.parents[1]
+            completed = subprocess.run(
+                ["git", "-C", str(outer), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertRegex(completed.stdout.strip(), r"^[0-9a-f]{40}$")
+
     def test_a_nested_copy_reports_an_unknown_commit(self):
         """A copy inside another work tree must not claim the outer HEAD."""
-        scratch = REPO / ".tmp"
-        scratch.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=str(scratch)) as directory:
-            package = Path(directory) / "agent_common"
-            package.mkdir()
-            for name in ("__init__.py", "VERSION"):
-                shutil.copy2(PACKAGE / name, package / name)
+        with _nested_copy() as (_directory, package):
+            directory = str(package.parent)
             code = (
                 "import sys, json; sys.path.insert(0, %r); import agent_common; "
                 "print(json.dumps(agent_common.describe()))" % (directory,)
@@ -74,13 +127,8 @@ class DescribeTests(unittest.TestCase):
         self.assertEqual(record["source"], "unknown")
 
     def test_an_explicit_commit_environment_variable_wins(self):
-        scratch = REPO / ".tmp"
-        scratch.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=str(scratch)) as directory:
-            package = Path(directory) / "agent_common"
-            package.mkdir()
-            for name in ("__init__.py", "VERSION"):
-                shutil.copy2(PACKAGE / name, package / name)
+        with _nested_copy() as (_directory, package):
+            directory = str(package.parent)
             code = (
                 "import sys, json; sys.path.insert(0, %r); import agent_common; "
                 "print(json.dumps(agent_common.describe()))" % (directory,)
@@ -157,13 +205,8 @@ class CommitFileTests(unittest.TestCase):
     """A COMMIT file is provenance only when it holds a commit id."""
 
     def test_a_whitespace_only_commit_file_is_unknown(self):
-        scratch = REPO / ".tmp"
-        scratch.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=str(scratch)) as directory:
-            package = Path(directory) / "agent_common"
-            package.mkdir()
-            for name in ("__init__.py", "VERSION"):
-                shutil.copy2(PACKAGE / name, package / name)
+        with _nested_copy() as (_directory, package):
+            directory = str(package.parent)
             (package / "COMMIT").write_text("  \n", encoding="utf-8")
             code = (
                 "import sys, json; sys.path.insert(0, %r); import agent_common; "
