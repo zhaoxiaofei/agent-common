@@ -643,5 +643,25 @@ class MakefileScratchTests(unittest.TestCase):
             self.assertFalse(Path(created[0]).exists(), created[0])
 
 
+
+class _Fixes20261215TestGrowthTests(unittest.TestCase):
+    """Regression test for the 2026-12-15 verified test-growth finding."""
+
+    def test_run_named_module_under_a_scratch_named_subdirectory_is_reported(self):
+        import check_test_growth
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            nested = root / "tests" / "tmp"
+            nested.mkdir(parents=True)
+            (nested / "test_fix_bugs_verified_20270101.py").write_text(
+                "def test_x(): pass\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                check_test_growth.unexpected_run_modules(root / "tests"),
+                ["tmp/test_fix_bugs_verified_20270101.py"],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -123,302 +123,62 @@ def _record_credential_key(name: Any) -> bool:
 
 
 #: The key/separator of a credential assignment in free text (``token=...``,
-#: ``"api_key": "..."`` or ``Authorization: Bearer ...``).  Only one key (one
-#: token, or one quoted phrase) and the separator are consumed: the caller
-#: keeps scanning the value, so an outer non-credential assignment such as
-#: ``body=api_key=SECRET`` cannot swallow the nested credential, and a
-#: preceding word cannot become the key.
-_ASSIGNMENT_KEY_RE = re.compile(
-    r"(?i)(?<![\w.-])"
-    r"(?:(?P<quote>[\"'])(?P<quoted>[^\"'\n]{1,80})(?P=quote)"
-    r"|(?P<key>[A-Za-z0-9_.-]{1,80}))"
-    # Horizontal whitespace only: a newline after an empty value must not be
-    # treated as separator whitespace that masks the next line.
-    r"(?P<sep>[ \t]*[:=][ \t]*)"
-)
-#: The scalar value that follows a credential assignment key.
-_ASSIGNMENT_VALUE_RE = re.compile(
-    r"(?i)(?:(?:bearer|basic)\s+)?"
-    r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;}{]+)"
-)
-#: An ``Authorization`` header's value is the whole credential whatever scheme follows
-#: (``Digest``, ``Negotiate``, ``AWS4-HMAC-SHA256``, ...).  A quoted value
-#: (a JSON string or a quoted log field) is escape-aware and ends at its closing
-#: quote so trailing JSON fields survive; an unquoted header value consumes the
-#: rest of the line.
-_AUTHORIZATION_VALUE_RE = re.compile(
-    r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\n]+)"""
-)
+#: ``"api_key": "..."`` or ``Authorization: Bearer ...``).  The shared matcher
+#: lives in :mod:`agent_common.redaction`; these names stay importable wrappers.
+_ASSIGNMENT_KEY_RE = _redaction._ASSIGNMENT_KEY_RE
+_ASSIGNMENT_VALUE_RE = _redaction._ASSIGNMENT_VALUE_RE
+_AUTHORIZATION_VALUE_RE = _redaction._AUTHORIZATION_VALUE_RE
+_URL_RE = _redaction._URL_RE
+_BEARER_RE = _redaction._BEARER_TOKEN_RE
 
 
 def _authorization_key(key: Any) -> bool:
     """Whether a key names an ``Authorization`` header (including suffixes)."""
-    compacted = "".join(
-        character for character in str(key or "").lower() if character.isalnum()
-    )
-    return compacted.endswith("authorization")
-_URL_RE = re.compile(
-    r"(?i)(?:"
-    r"(?:[A-Za-z][A-Za-z0-9+.\-]*://"
-    r"|(?<![\w:/])//"
-    r"|(?<![\w:/])[A-Za-z][A-Za-z0-9+.\-]*:/)"
-    r"[^\s'\"<>]+"
-    # A bare-userinfo endpoint in free text (``user:pw@host/v1``) still
-    # carries a password.  The colon is mandatory, so an e-mail address and a
-    # ``mailto:user@host`` value are not matched.  The path/query/fragment is
-    # optional: ``user:pw@host``, ``user:pw@host:8080`` and the query form all
-    # leaked before.
-    r"|(?<![\w:/@])[A-Za-z0-9._~%+\-]+:[^\s:@/]+@[A-Za-z0-9.\-]+"
-    r"(?::\d+)?(?:[/?#][^\s'\"<>]*)?"
-    r")"
-)
-_BEARER_RE = re.compile(
-    r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{6,})"
-)
-
-#: URI schemes whose ``scheme:user@host`` spelling is an address, not
-#: endpoint userinfo.  Kept small and explicit so a bare password form
-#: (``user:pw@host``) is still treated as a credential.
-_OPAQUE_URI_SCHEMES = frozenset(
-    {"mailto", "tel", "urn", "data", "news", "sms", "cid", "mid", "xmpp", "sip", "sips"}
-)
-
-
-def _query_pairs(query: str) -> List[Tuple[str, str]]:
-    return _redaction.query_pairs(query)
+    return _redaction._authorization_key(key)
 
 
 def _redact_query_component(component: str) -> str:
     """Mask credential-named values in a query or fragment string."""
-    if not component:
-        return component
-    if not any(separator in component for separator in ("=", "&", ";")):
-        return component
-    pairs = _query_pairs(component)
-    if not pairs:
-        return component
-    return urllib.parse.urlencode(
-        [
-            (key, "<redacted>" if _credential_key(key) else value)
-            for key, value in pairs
-        ],
-        doseq=True,
+    return _redaction._redact_query_component(
+        component, _credential_key, _authorization_key
     )
 
 
 def _credential_query_or_fragment(text: str) -> bool:
     """Whether a scheme-less value carries a credential-named query/fragment."""
-    query = text.partition("?")[2].partition("#")[0]
-    fragment = text.partition("#")[2]
-    return any(
-        "=" in component
-        and any(
-            _credential_key(key) for key, _value in _query_pairs(component)
-        )
-        for component in (query, fragment)
-    )
+    return _redaction._credential_query_or_fragment(text, _credential_key)
 
 
 def _looks_url_shaped(text: str) -> bool:
-    """Whether masking userinfo on ``text`` cannot mangle ordinary prose.
-
-    An e-mail address (``user@host``) has no path and stays untouched; a
-    scheme-relative, one-slash or bare-userinfo endpoint does not.  A bare
-    userinfo without a path (``user:pw@host``) carries a password too, but the
-    colon requirement keeps ``mailto:user@host`` and other opaque URI schemes
-    unmangled.
-    """
-    value = str(text)
-    if "://" in value or value.startswith("//"):
-        return True
-    if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*:/", value):
-        return True
-    if "@" in value:
-        userinfo, _separator, rest = value.rpartition("@")
-        # A bare-userinfo endpoint carries a path after the host; a no-path
-        # password form is recognised by the colon in the userinfo.
-        if "/" in rest:
-            return True
-        scheme = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*):", value)
-        if ":" in userinfo and not (
-            scheme is not None
-            and scheme.group(1).lower() in _OPAQUE_URI_SCHEMES
-        ):
-            return True
-    # A scheme-less value with a credential in its query or fragment
-    # (``foo?api_key=SECRET``) is still a credential-bearing URL.
-    if _credential_query_or_fragment(value):
-        return True
-    return False
-
-
-def _redact_textual_userinfo(base: str) -> str:
-    """Mask the userinfo of an authority ``urlsplit`` could not represent."""
-    match = re.match(
-        r"^(?P<prefix>(?:[A-Za-z][A-Za-z0-9+.\-]*:)?/*)(?P<rest>.*)$",
-        base,
-    )
-    if match is None:
-        return base
-    prefix, rest = match.group("prefix"), match.group("rest")
-    authority, separator, tail = rest.partition("/")
-    if "@" in authority:
-        userinfo, _at, host = authority.rpartition("@")
-        user, colon, _password = userinfo.partition(":")
-        authority = (
-            user + ":<redacted>@" + host
-            if colon
-            else "<redacted>@" + host
-        )
-    return prefix + authority + separator + tail
-
-
-def _redact_url_textually(raw: str) -> str:
-    """Scrub a URL ``urlsplit`` did not expose as scheme + authority.
-
-    Covers scheme-relative (``//user:pw@host/v1``), one-slash
-    (``http:/user:pw@host/v1``), triple-or-more-slash
-    (``http:///user:pw@host/v1``) and bare-userinfo (``user:pw@host/v1``)
-    forms.
-    """
-    head, fragment_separator, fragment = raw.partition("#")
-    base, query_separator, query = head.partition("?")
-    query = _redact_query_component(query)
-    fragment = _redact_query_component(fragment)
-    base = _redact_textual_userinfo(base)
-    return (
-        base
-        + (query_separator + query if query_separator else "")
-        + (fragment_separator + fragment if fragment_separator else "")
-    )
+    """Whether masking userinfo on ``text`` cannot mangle ordinary prose."""
+    return _redaction._looks_like_url(text, _credential_key)
 
 
 def _redact_url(text: str) -> str:
-    """Mask URL userinfo and credential-named query/fragment values.
-
-    A value without ``://`` is not automatically safe: a scheme-relative
-    (``//user:pw@host/v1``), one-slash (``http:/user:pw@host/v1``) or bare
-    userinfo (``user:pw@host/v1``) form still carries a password.  The old
-    early return leaked all three into the durable journal, and even a parsed
-    URL kept its fragment verbatim.
-    """
-    raw = str(text)
-    try:
-        parsed = urllib.parse.urlsplit(raw)
-    except ValueError:
-        return (
-            _redact_url_textually(raw) if _looks_url_shaped(raw) else raw
-        )
-    if parsed.scheme and parsed.netloc:
-        netloc = parsed.netloc
-        if "@" in netloc:
-            netloc = "<redacted>@" + netloc.rsplit("@", 1)[-1]
-        query = _redact_query_component(parsed.query)
-        fragment = _redact_query_component(parsed.fragment)
-        return urllib.parse.urlunsplit(
-            (parsed.scheme, netloc, parsed.path, query, fragment)
-        )
-    if not _looks_url_shaped(raw):
-        return raw
-    return _redact_url_textually(raw)
+    """Mask URL userinfo, path credentials and credential query/fragments."""
+    return _redaction._redact_url_text(text, _credential_key, _authorization_key)
 
 
 def _redact_assignment_value(value: str) -> str:
     """Mask a scalar assignment value, preserving surrounding quotes."""
-    if value[:1] in ("'", '"') and value[-1:] == value[:1]:
-        return "%s<redacted>%s" % (value[0], value[0])
-    # An unquoted assignment inside a quoted JSON string swallowed the closing
-    # quote; keep trailing quote characters so the surrounding syntax survives.
-    trailing = ""
-    while value and value[-1] in ("'", '"'):
-        trailing = value[-1] + trailing
-        value = value[:-1]
-    return "<redacted>" + trailing
+    return _redaction._redact_assignment_value(value)
 
 
 def _redact_assignments(text: str) -> str:
-    """Mask credential assignments, including ones nested inside a value.
-
-    Example: ``body=api_key=SECRET`` becomes ``body=api_key=<redacted>``.
-
-    Counterexample: ``max_tokens=512`` is a generation counter, not a
-    credential, and stays readable.
-    """
-    pieces = []
-    position = 0
-    while True:
-        match = _ASSIGNMENT_KEY_RE.search(text, position)
-        if match is None:
-            pieces.append(text[position:])
-            return "".join(pieces)
-        pieces.append(text[position : match.end()])
-        key = match.group("quoted") or match.group("key")
-        if _credential_key(key) or _authorization_key(key):
-            if _authorization_key(key):
-                value = _AUTHORIZATION_VALUE_RE.match(text, match.end())
-            else:
-                value = _ASSIGNMENT_VALUE_RE.match(text, match.end())
-            if value is not None:
-                pieces.append(_redact_assignment_value(value.group(0)))
-                position = value.end()
-                continue
-        position = match.end()
-
-
-#: A command-line credential flag followed by a separate argument value
-#: (``--api-key SECRET``).  ``--api-key=SECRET`` is handled by the assignment
-#: pass; the value itself is consumed by :func:`_redact_cli_flags` with the
-#: same key-aware matcher as free text so scheme-prefixed values mask fully.
-_CLI_CREDENTIAL_FLAG_RE = re.compile(
-    r"(?i)(?<![\w-])(--[A-Za-z0-9_.-]{1,80})([ \t]+)"
-)
+    """Mask credential assignments, including ones nested inside a value."""
+    return _redaction._redact_text_assignments(
+        text, _credential_key, _authorization_key
+    )
 
 
 def _redact_cli_flags(text: str) -> str:
-    pieces: List[str] = []
-    position = 0
-    while True:
-        match = _CLI_CREDENTIAL_FLAG_RE.search(text, position)
-        if match is None:
-            pieces.append(text[position:])
-            return "".join(pieces)
-        pieces.append(text[position : match.end()])
-        key = match.group(1)[2:]
-        value = None
-        if _authorization_key(key):
-            value = _AUTHORIZATION_VALUE_RE.match(text, match.end())
-        elif _credential_key(key):
-            value = _ASSIGNMENT_VALUE_RE.match(text, match.end())
-        if value is not None:
-            pieces.append(_redact_assignment_value(value.group(0)))
-            position = value.end()
-            continue
-        position = match.end()
+    return _redaction._redact_cli_flags(text, _credential_key, _authorization_key)
 
 
 def _redact_bearer(match: "re.Match[str]") -> str:
-    """Mask a credential-shaped Bearer/Basic token, not ordinary prose.
+    """Mask a credential-shaped Bearer/Basic token, not ordinary prose."""
+    return _redaction._redact_bearer_token(match, _credential_key)
 
-    A real header value (``Authorization: Bearer <token>``) is handled by the
-    key-aware assignment pass, so this pass only needs to recognise tokens that
-    have a credential shape: a digit/symbol, or a long mixed-case run.  Plain
-    words such as "configuration", "authentication" and "token" stay readable.
-    """
-    token = match.group(2)
-    prose_word = token.isalpha() and token.islower()
-    if match.group(1).lower() == "bearer" and not prose_word:
-        # "Bearer" is a credential scheme far more often than an English
-        # adjective, so a non-lowercase word after it is treated as a token.
-        return "%s <redacted>" % match.group(1)
-    credential_shaped = (
-        any(not character.isalnum() for character in token)
-        or any(character.isdigit() for character in token)
-        or (_credential_key(token) and not token.islower())
-        or (len(token) >= 16 and not (token.islower() or token.isupper()))
-    )
-    if not credential_shaped:
-        return match.group(0)
-    return "%s <redacted>" % match.group(1)
 
 #: Outcomes a recovery record may state.  They are deliberately distinct so a
 #: reader can tell "continued unchanged" from "degraded with omissions".
@@ -1044,6 +804,12 @@ class RecoveryRecord:
     def __post_init__(self) -> None:
         self.tier = tier_rank(self.tier)
         diagnostic_code(self.code)
+        for name in ("run_id", "event_id", "timestamp"):
+            setattr(
+                self,
+                name,
+                redact_text(_one_line(getattr(self, name) or "")),
+            )
         if self.outcome not in OUTCOMES:
             raise RecoveryPolicyError(
                 "unknown recovery outcome %r; expected one of %s"
@@ -1500,8 +1266,16 @@ class RecoveryJournal:
             payload = dict(record)
         with self._lock:
             self._seed_sequence()
-            self._sequence = max(self._sequence, record_sequence(payload))
             event_id = str(payload.get("event_id") or "")
+            if not event_id:
+                # Give every appended record a stable identity: two identical
+                # records without an event_id otherwise collapsed into one
+                # line-keyed entry when ``records()`` merged mirror lines.
+                event_id, allocated_sequence = self._allocate_event_id()
+                payload["event_id"] = event_id
+                if not payload.get("sequence"):
+                    payload["sequence"] = allocated_sequence
+            self._sequence = max(self._sequence, record_sequence(payload))
             if event_id and event_id in self._event_ids:
                 # Reopening a run must not overwrite the earlier event under
                 # the same id (``records`` keeps only the first occurrence).
@@ -1649,9 +1423,9 @@ class RecoveryJournal:
         self.flush_pending()
         canonical_status, status_detail = normalize_status(status)
         manifest = {
-            "run_id": self.run_id,
+            "run_id": redact_text(self.run_id),
             "status": canonical_status,
-            "status_detail": status_detail,
+            "status_detail": redact_text(status_detail),
             "started_at": self._started_at
             or (self.metadata or {}).get("started_at")
             or None,
@@ -1710,7 +1484,7 @@ class RecoveryJournal:
         Counterexample: malformed lines are skipped, not treated as an empty
         history; the caller can compare with ``pending`` and ``audit_errors``.
         """
-        seen: Dict[str, Dict[str, Any]] = {}
+        seen: Dict[Any, Dict[str, Any]] = {}
         paths = [self.events_path]
         if self.fallback_directory is not None:
             paths.append(self.fallback_directory / self.filename)
@@ -1719,7 +1493,7 @@ class RecoveryJournal:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            for line in text.splitlines():
+            for line_number, line in enumerate(text.splitlines()):
                 try:
                     entry = json.loads(line)
                 except (ValueError, RecursionError):
@@ -1732,6 +1506,8 @@ class RecoveryJournal:
                     if event_id:
                         seen.setdefault(event_id, entry)
                     else:
+                        # A hand-written line without an event_id still merges
+                        # across the primary/fallback mirror of the same record.
                         seen[line] = entry
         return sorted(
             seen.values(),
@@ -1935,6 +1711,14 @@ class MarkdownReport:
                     "cannot write recovery report %s: %s" % (self.path, exc)
                 ) from exc
             try:
+                # The fallback path gets the same parent-exists check as the
+                # primary: _atomic_write_text would otherwise create a
+                # mistyped fallback directory tree.
+                if not self.fallback_path.parent.is_dir():
+                    raise FileNotFoundError(
+                        "recovery report directory does not exist: %s"
+                        % self.fallback_path.parent
+                    )
                 _atomic_write_text(self.fallback_path, text)
                 return self.fallback_path
             except OSError as fallback_exc:
@@ -2343,6 +2127,7 @@ class RecoveryController:
                     fallback=fallback_description if fallback is not None else "",
                     affected_outputs=affected_outputs,
                     remaining_uncertainty=remaining_uncertainty,
+                    validation=validation,
                     human_review=human_review or (exhausted and fallback is None),
                     output_effects=(
                         "the attempt failed; another bounded attempt follows"
@@ -2401,6 +2186,7 @@ class RecoveryController:
                     fallback=fallback_description,
                     omissions=omissions,
                     affected_outputs=affected_outputs,
+                    validation=validation,
                     remaining_uncertainty=remaining_uncertainty,
                     human_review=True,
                     output_effects="the requested operation and its fallback both failed; the "
@@ -2538,7 +2324,7 @@ class RecoveryController:
             self.journal.flush_pending()
             alerts = self.journal.drain_alerts()
             for alert in alerts:
-                self._log(
+                self._log_text(
                     "TIER-WARNING-AUDIT_WRITE_FAILED: %s (%s); records retained for fallback %s"
                     % (alert.get("code"), alert.get("message"), alert.get("fallback"))
                 )
@@ -2682,7 +2468,7 @@ def render_run_markdown(
     # The run id is caller/CLI supplied; collapse line breaks and render it as
     # a code span whose fence is longer than any backtick run in the value, so
     # it cannot forge a heading or an inline link.
-    safe_run_id = _one_line(run_id)
+    safe_run_id = redact_text(_one_line(run_id))
     canonical_status, status_detail = normalize_status(status)
     lines = [
         "## Run %s" % _inline_code(safe_run_id),
@@ -2690,7 +2476,10 @@ def render_run_markdown(
         "Status: **%s**" % _one_line(canonical_status),
     ]
     if status_detail:
-        lines.append("Status detail: %s" % _inline_code(_one_line(status_detail)))
+        lines.append(
+            "Status detail: %s"
+            % _inline_code(redact_text(_one_line(status_detail)))
+        )
     safe_started = (
         _one_line(redact_text(started_at)) if started_at else "not recorded"
     )

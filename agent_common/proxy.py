@@ -12,8 +12,9 @@ there.  Everything else (the credential predicate, the query helpers, the
 retry-proxy registry) is imported directly.
 
 Example:
-    ``start_prep_proxy(selection)`` returns a base URL whose loopback port
-    answers for the child; ``stop_prep_proxy(url)`` shuts it down.
+    ``start_prep_proxy("https://host/v1", {"temperature": 0})`` returns a base
+    URL whose loopback port answers for the child; ``stop_prep_proxy(url)``
+    shuts it down.
 
 Counterexample:
     Do not pass a proxied base URL to a record: it names ``127.0.0.1`` and a
@@ -31,6 +32,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, Mapping, Optional, Tuple
 
+from . import redaction as _redaction
 from .endpoint import (
     _query_pairs,
     _secret_query_key,
@@ -40,9 +42,11 @@ from .endpoint import (
 from .errors import config_error
 from .llm_retry import (
     _PROXY_REGISTRY as _SHARED_PROXY_REGISTRY,
+    _append_merged_query as _append_query,
     _forwardable_request_headers,
     _forwardable_response_headers,
     _read_request_body,
+    _reject_dot_segments,
     _relay_response_body,
     _request_is_chunked,
     start_retry_proxy,
@@ -80,6 +84,32 @@ _PREP_OPENER = urllib.request.build_opener(
 )
 
 
+def _copy_override(value: Any, active: set, depth: int) -> Any:
+    """Validate/copy a Mapping override with the cycle and depth guards.
+
+    The old merge assigned a Mapping override directly when the base key was
+    absent, so a cyclic or too-deep object bypassed both guards.
+    """
+    if not isinstance(value, Mapping):
+        return value
+    if depth > 64:
+        raise config_error("the request preparation object is nested too deeply")
+    marker = id(value)
+    if marker in active:
+        raise config_error("the request preparation object is cyclic")
+    active.add(marker)
+    try:
+        copied: Dict[str, Any] = {}
+        for key, item in value.items():
+            if isinstance(item, Mapping):
+                copied[key] = _copy_override(item, active, depth + 1)
+            else:
+                copied[key] = item
+        return copied
+    finally:
+        active.discard(marker)
+
+
 def _deep_merge(
     base: Dict[str, Any],
     override: Mapping[str, Any],
@@ -95,12 +125,10 @@ def _deep_merge(
     try:
         for key, value in override.items():
             if isinstance(value, Mapping):
-                if id(value) in active:
-                    raise config_error("the request preparation object is cyclic")
                 if isinstance(base.get(key), dict):
                     _deep_merge(base[key], value, active, depth + 1)
                 else:
-                    base[key] = value
+                    base[key] = _copy_override(value, active, depth + 1)
             else:
                 base[key] = value
     finally:
@@ -133,56 +161,6 @@ def deep_merge(base: Dict[str, Any], override: Mapping[str, Any]) -> Dict[str, A
             % type(override).__name__
         )
     return _deep_merge(base, override, set(), 0)
-
-
-def _reject_dot_segments(path: str) -> None:
-    """Reject ``.``/``..`` path segments before they escape the proxy prefix.
-
-    A single ``unquote`` let a double-encoded ``%252e%252e`` through; the
-    upstream may decode it once more and resolve ``..`` outside the prefix.
-    Decode repeatedly until stable, then refuse any residual encoded dot,
-    slash or backslash.
-    """
-    decoded = str(path or "")
-    for _attempt in range(8):
-        candidate = urllib.parse.unquote(decoded)
-        if candidate == decoded:
-            break
-        decoded = candidate
-    if "\\" in decoded:
-        # ``%5c`` decodes to a literal backslash here, which the residual
-        # ``%5c`` check below can no longer see.  A backslash-normalizing
-        # upstream would read ``..\admin`` as traversal, so refuse any
-        # backslash in the forwarded path.
-        raise ValueError("request target must not contain a backslash")
-    if any(segment in (".", "..") for segment in decoded.split("/")):
-        raise ValueError(
-            "request target must not contain '.' or '..' path segments"
-        )
-    if re.search(r"(?i)%2e|%2f|%5c", decoded):
-        raise ValueError(
-            "request target must not contain encoded '.' or path separators"
-        )
-
-
-def _append_query(target: str, extra: str) -> str:
-    """Merge ``extra`` into ``target``'s query, preferring the client's value.
-
-    Blindly appending produced ``?api-version=2023&api-version=2024``; a gateway
-    may take either.  A duplicate key already present in the client request
-    wins, and every other configured parameter is added.
-    """
-    if not extra:
-        return target
-    base, separator, existing = target.partition("?")
-    if not separator:
-        return target + "?" + extra
-    pairs = _query_pairs(existing)
-    client_keys = {key for key, _value in pairs}
-    pairs += [
-        (key, value) for key, value in _query_pairs(extra) if key not in client_keys
-    ]
-    return base + "?" + urllib.parse.urlencode(pairs, doseq=True)
 
 
 class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
@@ -477,11 +455,17 @@ def start_prep_proxy(target_base: str, prep: Mapping[str, Any]) -> Tuple[str, st
     try:
         parsed_target = urllib.parse.urlsplit(target_text)
         if parsed_target.query:
-            pairs = urllib.parse.parse_qsl(
-                parsed_target.query, keep_blank_values=True
-            )
+            # Use the shared semicolon-aware parser and scrub credentials
+            # embedded in non-secret parameter values; a raw parse_qsl
+            # flattened ``?a=1;b=2`` into one mangled value.
+            pairs = _query_pairs(parsed_target.query)
             kept = [
-                (key, value)
+                (
+                    key,
+                    _redaction._redact_value_text(
+                        value, _secret_query_key, _redaction._authorization_key
+                    ),
+                )
                 for key, value in pairs
                 if not _secret_query_key(key)
             ]

@@ -255,5 +255,17 @@ class BareFileRedactionTests(unittest.TestCase):
         self.assertNotIn("SECRET2", failure.message)
 
 
+
+class _Fixes20261215AgentFailureDocTests(unittest.TestCase):
+    """Regression test for the 2026-12-15 verified one_line docstring finding."""
+
+    def test_one_line_docstring_example_matches_implementation(self):
+        doc = dsh_events.AgentFailure.one_line.__doc__ or ""
+        example = dsh_events.AgentFailure("transport", "TRANSPORT", "msg", True).one_line()
+        self.assertEqual(example, "transport (TRANSPORT); retryable; msg")
+        self.assertIn("transport (TRANSPORT); retryable;", doc)
+        self.assertNotIn("transport (TRANSPORT, retryable)", doc)
+
+
 if __name__ == "__main__":
     unittest.main()

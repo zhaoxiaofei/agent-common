@@ -462,7 +462,9 @@ class RetrySchedule:
 
     def __init__(self, policy: Optional[Mapping[str, Any]] = None):
         document = dict(policy or load_policy())
-        retry = document.get("retry") or DEFAULT_POLICY["retry"]
+        retry = document.get("retry")
+        if retry is None:
+            retry = DEFAULT_POLICY["retry"]
         if not isinstance(retry, Mapping):
             raise ValueError("the retry policy must be a mapping")
         raw = dict(retry)
@@ -863,78 +865,33 @@ def _credential_query_key(name: Any) -> bool:
     )
 
 
-_PATH_ASSIGNMENT_RE = re.compile(
-    r"(?i)(?<![\w.-])"
-    r"(?:(?P<quote>[\"'])(?P<quoted>[^\"'\n]{1,80})(?P=quote)"
-    r"|(?P<key>[A-Za-z0-9_.-]{1,80}))"
-    r"(?P<sep>[ \t]*[:=][ \t]*)"
-)
-_PATH_VALUE_RE = re.compile(
-    r"""(?i)(?:(?:bearer|basic)\s+)?"""
-    r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;}{]+)"""
-)
-_PATH_AUTHORIZATION_VALUE_RE = re.compile(
-    r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\n]+)"""
-)
-
-
 def _redact_path_credentials(path: str) -> str:
     """Scrub credential assignments embedded in a URL path.
 
     A gateway URL such as ``https://host/v1/api_key=SECRET`` carries its secret
-    in the path; persisted base URLs (overlays and the retry proxy) must not
-    emit it verbatim.
+    in the path; percent-encoded spellings (``api%5Fkey=SECRET``) are decoded
+    before scanning.  The shared scanner lives in :mod:`agent_common.redaction`.
     """
-    text = str(path or "")
-    pieces: List[str] = []
-    position = 0
-    while True:
-        match = _PATH_ASSIGNMENT_RE.search(text, position)
-        if match is None:
-            pieces.append(text[position:])
-            return "".join(pieces)
-        pieces.append(text[position : match.end()])
-        key = match.group("quoted") or match.group("key")
-        compacted = "".join(
-            character for character in key.lower() if character.isalnum()
-        )
-        value = None
-        if compacted.endswith("authorization"):
-            value = _PATH_AUTHORIZATION_VALUE_RE.match(text, match.end())
-        elif _credential_query_key(key):
-            value = _PATH_VALUE_RE.match(text, match.end())
-        if value is not None:
-            value_text = value.group(0)
-            if value_text[:1] in ("'", '"') and value_text[-1:] == value_text[:1]:
-                value_text = "%s<redacted>%s" % (value_text[0], value_text[0])
-            else:
-                # Keep trailing quote characters that delimit a surrounding
-                # JSON/quoted string instead of consuming them.
-                trailing = ""
-                while value_text and value_text[-1] in ("'", '"'):
-                    trailing = value_text[-1] + trailing
-                    value_text = value_text[:-1]
-                value_text = "<redacted>" + trailing
-            pieces.append(value_text)
-            position = value.end()
-            continue
-        position = match.end()
+    return _redaction._redact_path_credentials(
+        path, _credential_query_key, _redaction._authorization_key
+    )
 
 
 def _reject_dot_segments(path: str) -> None:
     """Reject ``.``/``..`` segments before they escape the proxy prefix.
 
-    A single ``unquote`` let a double-encoded ``%252e%252e`` through; the
-    upstream may decode it once more and resolve ``..`` outside the prefix.
-    Decode repeatedly until stable, then refuse any residual encoded dot,
-    slash or backslash.
+    Decode repeatedly until stable (bounded so a pathological deeply encoded
+    target fails closed instead of looping forever), then refuse any residual
+    encoded dot, slash or backslash.  ``proxy`` imports this one implementation.
     """
     decoded = str(path or "")
-    for _attempt in range(8):
+    for _attempt in range(64):
         candidate = urllib.parse.unquote(decoded)
         if candidate == decoded:
             break
         decoded = candidate
+    else:
+        raise ValueError("request target is percent-encoded too deeply")
     if "\\" in decoded:
         # ``%5c`` decodes to a literal backslash here, which the residual
         # ``%5c`` check below can no longer see.  A backslash-normalizing
@@ -973,7 +930,7 @@ def _append_merged_query(target: str, extra: str) -> str:
 
 
 def _query_carries_credential(query: str) -> bool:
-    """Whether an upstream base query contains a credential-named parameter."""
+    """Whether a query carries a credential by name or embedded in a value."""
     if not query:
         return False
     try:
@@ -985,7 +942,14 @@ def _query_carries_credential(query: str) -> bool:
     except ValueError:
         # A query too malformed to inspect is not safe to forward verbatim.
         return True
-    return any(_credential_query_key(key) for key, _value in pairs)
+    for key, value in pairs:
+        if _credential_query_key(key):
+            return True
+        if value and _redaction._redact_value_text(
+            value, _credential_query_key, _redaction._authorization_key
+        ) != value:
+            return True
+    return False
 
 
 class RetryProxy:
@@ -1460,7 +1424,12 @@ def _overlay_base_url(value: Any) -> str:
     # only credential-named values) so the generated baseURL stays routable.
     try:
         kept = [
-            (key, value)
+            (
+                key,
+                _redaction._redact_value_text(
+                    value, _credential_query_key, _redaction._authorization_key
+                ),
+            )
             for key, value in urllib.parse.parse_qsl(
                 parsed.query.replace(";", "&"), keep_blank_values=True
             )
@@ -1522,13 +1491,11 @@ def dots_dsh_overlay(
     document = _merge_policy(policy or load_policy())
     dots = document["dots"]
     compaction = document["compaction"]
-    # Validate the capacities: int() alone accepted 0/negative and emitted a
-    # model block no harness can satisfy.
-    try:
-        context_window = int(context_window)
-        max_tokens = int(max_tokens)
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError("context_window and max_tokens must be integers") from None
+    # Validate the capacities: bool/float/string values were coerced/truncated
+    # by int() (``True`` became 1, ``10.9`` became 10); the catalog contract
+    # requires exact integers, and 0/negative values are rejected too.
+    if type(context_window) is not int or type(max_tokens) is not int:
+        raise ValueError("context_window and max_tokens must be integers")
     if context_window <= 0:
         raise ValueError("context_window must be positive, not %d" % context_window)
     if max_tokens <= 0:

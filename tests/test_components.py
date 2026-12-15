@@ -357,5 +357,33 @@ class DirtyFlagTypeTests(unittest.TestCase):
                     )
 
 
+
+class _Fixes20261215ManifestTests(unittest.TestCase):
+    """Regression tests for the 2026-12-15 verified manifest findings."""
+
+    def test_failed_replace_removes_the_temporary_manifest(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "repo-commits.json").mkdir()
+            with self.assertRaises(OSError):
+                components.write_manifest(root, [], copy_id="abc")
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["repo-commits.json"])
+
+    def test_non_utf8_manifest_raises_config_error(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "repo-commits.json").write_bytes(b"\xff\xfe")
+            from agent_common.errors import ConfigError
+
+            with self.assertRaises(ConfigError):
+                components.read_manifest(root)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

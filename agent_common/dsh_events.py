@@ -252,7 +252,8 @@ class AgentFailure:
 
         Example:
             ``AgentFailure("transport", "TRANSPORT", "dsh: TRANSPORT: ...",
-            True).one_line()`` starts ``"transport (TRANSPORT, retryable)"``.
+            True).one_line()`` returns
+            ``"transport (TRANSPORT); retryable; dsh: TRANSPORT: ..."``.
 
         Counterexample:
             Do not log ``message`` alone; the class and the retry decision are the

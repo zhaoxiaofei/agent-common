@@ -30,6 +30,7 @@ Counterexample:
 from __future__ import annotations
 
 import json
+import re
 import urllib.parse
 from pathlib import Path
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
@@ -276,12 +277,553 @@ def query_carries_credential(
         ``query_carries_credential("a=1&api_key=SECRET")`` is ``True``.
 
     Counterexample:
-        An unparseable query reports ``False`` from "no pairs found"; that is why
-        the caller must also validate the query, not only scan it.
+        Malformed percent escapes are parsed verbatim (``a=%ZZ&b=2`` yields
+        ``[("a", "%ZZ"), ("b", "2")]``), so a non-empty pair list is not proof
+        the query encoding is valid; a caller that needs strict encoding must
+        validate the query separately.
     """
     return any(
         credential_key(key, names=names, suffixes=suffixes)
         for key, _value in query_pairs(query)
+    )
+
+
+
+# ---------------------------------------------------------------------------
+# Shared free-text, URL, path, query and CLI scanners
+#
+# ``recovery``, ``endpoint``, ``llm_retry`` and ``proxy`` all used to carry
+# hand-maintained copies of these matchers.  They drifted (one copy was not
+# escape-aware, another did not decode percent-encoded path segments, and the
+# CLI-flag matcher existed only in ``recovery``), so a secret could be masked on
+# one sink and kept on another.  They live here once; the modules keep their
+# historical private names as thin wrappers around these helpers.
+# ---------------------------------------------------------------------------
+
+_ASSIGNMENT_KEY_RE = re.compile(
+    r"(?i)(?<![\w.-])"
+    r"(?:(?P<quote>[\"'])(?P<quoted>[^\"'\n]{1,80})(?P=quote)"
+    r"|(?P<key>[A-Za-z0-9_.-]{1,80}))"
+    r"(?P<sep>[ \t]*[:=][ \t]*)"
+)
+
+#: Escape-aware quoted value plus the unquoted scalar form.  ``[^"\\\n]|\\.``
+#: consumes an escaped quote inside a quoted JSON/log value so the tail of the
+#: secret is masked and the surrounding JSON syntax survives.
+_ASSIGNMENT_VALUE_RE = re.compile(
+    r"(?i)(?:(?:bearer|basic)\s+)?"
+    r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;}{]+)"""
+)
+
+#: An ``Authorization`` header's value is the whole credential regardless of
+#: scheme; a quoted value is escape-aware and an unquoted header consumes the
+#: rest of the line.
+_AUTHORIZATION_VALUE_RE = re.compile(
+    r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\n]+)"""
+)
+
+_CLI_FLAG_RE = re.compile(
+    r"(?i)(?<![\w-])(--[A-Za-z0-9_.-]{1,80})([ \t]+)"
+)
+_OPTION_LIKE_RE = re.compile(r"^--?[A-Za-z]")
+
+_BEARER_TOKEN_RE = re.compile(
+    r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{6,})"
+)
+
+_OPAQUE_URI_SCHEMES = frozenset(
+    {"mailto", "tel", "urn", "data", "news", "sms", "cid", "mid", "xmpp", "sip", "sips"}
+)
+
+#: URLs and bare-userinfo candidates in free text.  A candidate is filtered by
+#: :func:`_is_credential_userinfo` / :func:`_looks_like_url`, so an e-mail address
+#: and an ``@``-containing model id stay readable while a password form or a
+#: scheme-less gateway token is masked.
+_URL_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:[A-Za-z][A-Za-z0-9+.\-]*://"
+    r"|(?<![\w:/])//"
+    r"|(?<![\w:/])[A-Za-z][A-Za-z0-9+.\-]*:/)"
+    r"[^\s'\"<>]+"
+    r"|(?<![\w:/@])[A-Za-z0-9._~%+\-]+[:@][^\s'\"<>]*"
+    r")"
+)
+
+_CREDENTIAL_JSON_ESCAPE_RE = re.compile(r"\\(.)")
+
+
+def _default_key_predicate(name: Any) -> bool:
+    return credential_key(name)
+
+
+def _authorization_key(key: Any) -> bool:
+    """Whether a key names an ``Authorization`` header (including suffixes)."""
+    compacted = "".join(
+        character for character in str(key or "").lower() if character.isalnum()
+    )
+    return compacted.endswith("authorization")
+
+
+def _key_predicate(key_predicate=None):
+    return credential_key if key_predicate is None else key_predicate
+
+
+def _auth_predicate(auth_predicate=None):
+    return _authorization_key if auth_predicate is None else auth_predicate
+
+
+def _looks_option_like(value: str) -> bool:
+    """Whether a would-be credential value is actually the next CLI option."""
+    return bool(_OPTION_LIKE_RE.match(str(value or "")))
+
+
+def _redact_assignment_value(value: str) -> str:
+    """Mask a scalar assignment value, preserving surrounding quotes."""
+    if len(value) >= 2 and value[:1] in ("'", '"') and value[-1:] == value[:1]:
+        return "%s<redacted>%s" % (value[0], value[0])
+    trailing = ""
+    while value and value[-1] in ("'", '"'):
+        trailing = value[-1] + trailing
+        value = value[:-1]
+    return "<redacted>" + trailing
+
+
+def _unquote_credential_value(raw: str) -> str:
+    text = str(raw or "").strip()
+    scheme = re.match(r"(?i)(?:bearer|basic)\s+(.*)", text, re.S)
+    if scheme is not None:
+        text = scheme.group(1).strip()
+    if len(text) >= 2 and text[0] in ("'", '"') and text[-1] == text[0]:
+        inner = text[1:-1]
+        return _CREDENTIAL_JSON_ESCAPE_RE.sub(
+            lambda match: {
+                "n": "\n",
+                "t": "\t",
+                "r": "\r",
+            }.get(match.group(1), match.group(1)),
+            inner,
+        )
+    return text
+
+
+def _replace_assignments(
+    text: str,
+    key_predicate=None,
+    auth_predicate=None,
+    *,
+    replacement: Optional[str] = None,
+    collect: bool = False,
+):
+    key_pred = _key_predicate(key_predicate)
+    auth_pred = _auth_predicate(auth_predicate)
+    rendered = str(text)
+    pieces: List[str] = []
+    secrets: List[str] = []
+    position = 0
+    while True:
+        match = _ASSIGNMENT_KEY_RE.search(rendered, position)
+        if match is None:
+            pieces.append(rendered[position:])
+            break
+        key = match.group("quoted") or match.group("key")
+        is_auth = bool(auth_pred(key))
+        if is_auth or key_pred(key):
+            value_pattern = _AUTHORIZATION_VALUE_RE if is_auth else _ASSIGNMENT_VALUE_RE
+            value = value_pattern.match(rendered, match.end())
+            if value is not None:
+                raw_value = value.group(0)
+                if collect:
+                    secrets.append(_unquote_credential_value(raw_value))
+                if replacement is None:
+                    pieces.append(rendered[position : match.end()])
+                    pieces.append(_redact_assignment_value(raw_value))
+                else:
+                    # Path removal drops the whole ``key=value`` assignment.
+                    pieces.append(rendered[position : match.start()])
+                    pieces.append(replacement)
+                position = value.end()
+                continue
+        pieces.append(rendered[position : match.end()])
+        position = match.end()
+    return "".join(pieces), secrets
+
+
+def _redact_text_assignments(text: str, key_predicate=None, auth_predicate=None) -> str:
+    """Mask credential assignments in free text (escape-aware)."""
+    return _replace_assignments(text, key_predicate, auth_predicate)[0]
+
+
+def _redact_cli_flags(text: str, key_predicate=None, auth_predicate=None) -> str:
+    """Mask a CLI credential flag's separate argument value.
+
+    A flag followed by another option (``--api-key --verbose``) does not treat
+    that option as a credential value; the recorded command stays accurate.
+    """
+    key_pred = _key_predicate(key_predicate)
+    auth_pred = _auth_predicate(auth_predicate)
+    rendered = str(text)
+    pieces: List[str] = []
+    position = 0
+    while True:
+        match = _CLI_FLAG_RE.search(rendered, position)
+        if match is None:
+            pieces.append(rendered[position:])
+            break
+        pieces.append(rendered[position : match.end()])
+        key = match.group(1)[2:]
+        is_auth = bool(auth_pred(key))
+        value = None
+        if is_auth:
+            value = _AUTHORIZATION_VALUE_RE.match(rendered, match.end())
+        elif key_pred(key):
+            value = _ASSIGNMENT_VALUE_RE.match(rendered, match.end())
+        if value is not None and not _looks_option_like(value.group(0)):
+            pieces.append(_redact_assignment_value(value.group(0)))
+            position = value.end()
+            continue
+        position = match.end()
+    return "".join(pieces)
+
+
+def _redact_bearer_token(match: "re.Match[str]", key_predicate=None) -> str:
+    """Mask a credential-shaped Bearer/Basic token, never ordinary prose."""
+    key_pred = _key_predicate(key_predicate)
+    token = match.group(2)
+    prose_word = token.isalpha() and token.islower()
+    if match.group(1).lower() == "bearer" and not prose_word:
+        return "%s <redacted>" % match.group(1)
+    credential_shaped = (
+        any(not character.isalnum() for character in token)
+        or any(character.isdigit() for character in token)
+        or (key_pred(token) and not token.islower())
+        or (len(token) >= 16 and not (token.islower() or token.isupper()))
+    )
+    if not credential_shaped:
+        return match.group(0)
+    return "%s <redacted>" % match.group(1)
+
+
+def _textual_authority(text: str) -> str:
+    """The authority-like component of a URL-shaped string.
+
+    Handles a malformed authority after one extra slash (``http:/user@host/v1``)
+    or after the empty authority of ``http:///user@host/v1``.
+    """
+    head = str(text or "").split("#", 1)[0].split("?", 1)[0]
+    rest = head
+    if "://" in rest:
+        rest = rest.split("://", 1)[1]
+    elif rest.startswith("//"):
+        rest = rest[2:]
+    rest = rest.lstrip("/")
+    authority = rest.split("/", 1)[0]
+    if "@" in authority:
+        return authority
+    scheme_prefix = re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*:$", authority)
+    if "/" in rest and (not authority or scheme_prefix is not None):
+        tail = rest.split("/", 1)[1]
+        segment = tail.split("/", 1)[0]
+        if "@" in segment:
+            return segment
+    return authority
+
+
+def _is_url_shaped_value(value: str) -> bool:
+    if "://" in value or value.startswith("//"):
+        return True
+    return re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*:/", value) is not None
+
+
+def _is_credential_userinfo(text: str) -> bool:
+    """Whether textual userinfo in ``text`` is credential-shaped.
+
+    A colon-password form (even with ``:`` or ``@`` inside the password) and a
+    malformed-host userinfo are credentials.  A scheme-less username-only
+    value is a credential only when it is token-shaped or uses an endpoint
+    path (``/v1...``): a plain ``user@host/model`` stays a model id/e-mail.
+    """
+    value = str(text or "")
+    scheme = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*):", value)
+    if (
+        scheme is not None
+        and "://" not in value
+        and scheme.group(1).lower() in _OPAQUE_URI_SCHEMES
+    ):
+        return False
+    authority = _textual_authority(value)
+    if "@" not in authority:
+        return False
+    userinfo = authority.rsplit("@", 1)[0]
+    if ":" in userinfo:
+        return True
+    if _is_url_shaped_value(value):
+        return True
+    after = value.split("@", 1)[1] if "@" in value else ""
+    path = ""
+    if "/" in after:
+        path = "/" + after.split("/", 1)[1]
+    if path and (
+        path == "/v1"
+        or path.startswith("/v1/")
+        or any(character.isupper() for character in userinfo)
+    ):
+        return True
+    return False
+
+
+def _credential_query_or_fragment(text: str, key_predicate=None) -> bool:
+    key_pred = _key_predicate(key_predicate)
+    query = str(text or "").partition("?")[2].partition("#")[0]
+    fragment = str(text or "").partition("#")[2]
+    return any(
+        "=" in component
+        and any(key_pred(key) for key, _value in query_pairs(component))
+        for component in (query, fragment)
+    )
+
+
+def _looks_like_url(text: str, key_predicate=None) -> bool:
+    """Whether masking userinfo on ``text`` cannot mangle ordinary prose."""
+    value = str(text)
+    if _is_url_shaped_value(value):
+        return True
+    if _is_credential_userinfo(value):
+        return True
+    return _credential_query_or_fragment(value, key_predicate)
+
+
+#: Maximum percent-decoding layers accepted for one URL path segment.  Matches
+#: the request-target decoder in ``llm_retry``; a segment still changing after
+#: this many layers is unreadable and is dropped (fail closed).
+_MAX_DECODE_LAYERS = 64
+
+
+def _decode_repeated(
+    segment: str, limit: int = _MAX_DECODE_LAYERS
+) -> Optional[str]:
+    """Decode repeated percent-encoding, or ``None`` past the bound.
+
+    ``api_key%3DSECRET`` and multi-layer encoded paths become readable so the
+    assignment scanner can remove them.  A segment whose percent-encoding has
+    not stabilised by ``limit`` layers is unreadable: returning it as-is could
+    hide a credential from the scanner, so the caller drops it.
+    """
+    decoded = segment
+    for _attempt in range(limit):
+        candidate = urllib.parse.unquote(decoded)
+        if candidate == decoded:
+            return decoded
+        decoded = candidate
+    if urllib.parse.unquote(decoded) == decoded:
+        return decoded
+    return None
+
+
+def _redact_path_and_extract(
+    path: str, key_predicate=None, auth_predicate=None
+) -> Tuple[str, List[str]]:
+    """Scrub credential assignments embedded in a URL path.
+
+    Path segments are percent-decoded (repeatedly) before scanning, so
+    ``api%5Fkey=SECRET`` and ``api_key%3DSECRET`` are recognised too.  A
+    credential segment is removed rather than left as a literal ``<redacted>``
+    in a live base URL; unaffected segments keep their original spelling.
+    """
+    key_pred = _key_predicate(key_predicate)
+    auth_pred = _auth_predicate(auth_predicate)
+    raw = str(path or "")
+    if not raw:
+        return raw, []
+    leading = raw.startswith("/")
+    parts = raw.split("/")
+    output: List[str] = []
+    secrets: List[str] = []
+    for index, segment in enumerate(parts):
+        if segment == "":
+            output.append("")
+            continue
+        decoded = _decode_repeated(segment)
+        if decoded is None:
+            # Still percent-encoded past the decoding bound: fail closed by
+            # dropping the unreadable segment rather than leaving a possible
+            # credential in a persisted base URL, record or overlay.
+            continue
+        cleaned, found = _replace_assignments(
+            decoded,
+            key_pred,
+            auth_pred,
+            replacement="",
+            collect=True,
+        )
+        if found or cleaned != decoded:
+            secrets.extend(item for item in found if item)
+            if cleaned:
+                output.append(cleaned)
+            continue
+        output.append(segment)
+    joined = "/".join(output)
+    if leading and joined == "" and raw != "/":
+        joined = "/"
+    return joined, secrets
+
+
+def _redact_path_credentials(path: str, key_predicate=None, auth_predicate=None) -> str:
+    """The path with credential assignments removed."""
+    return _redact_path_and_extract(path, key_predicate, auth_predicate)[0]
+
+
+def _redact_value_text(
+    value: Any, key_predicate=None, auth_predicate=None, _depth: int = 0
+) -> str:
+    """Redact URLs and assignments embedded in one free-text value."""
+    text = str(value)
+    if _depth > 4:
+        return text
+    redacted = _URL_RE.sub(
+        lambda match: _redact_url_text(
+            match.group(0), key_predicate, auth_predicate, _depth=_depth + 1
+        ),
+        text,
+    )
+    redacted = _redact_text_assignments(redacted, key_predicate, auth_predicate)
+    redacted = _BEARER_TOKEN_RE.sub(
+        lambda match: _redact_bearer_token(match, key_predicate), redacted
+    )
+    return redacted
+
+
+def _redact_query_component(
+    component: str,
+    key_predicate=None,
+    auth_predicate=None,
+    *,
+    _depth: int = 0,
+) -> str:
+    """Mask credential-named values and embedded credentials in a query.
+
+    ``_depth`` is threaded through to embedded value scanning so nested URL
+    query values share the recursion bound instead of resetting it.
+    """
+    if not component:
+        return component
+    if not any(separator in component for separator in ("=", "&", ";")):
+        return component
+    pairs = query_pairs(component)
+    if not pairs:
+        return component
+    key_pred = _key_predicate(key_predicate)
+    rendered = []
+    changed = False
+    for key, value in pairs:
+        if key_pred(key):
+            rendered.append((key, "<redacted>"))
+            changed = True
+        else:
+            redacted_value = _redact_value_text(
+                value, key_pred, auth_predicate, _depth=_depth
+            )
+            if redacted_value != value:
+                changed = True
+            rendered.append((key, redacted_value))
+    if not changed:
+        # Nothing needed masking: keep the component's original spelling and
+        # avoid repeatedly re-encoding nested non-secret URL query values.
+        return component
+    return urllib.parse.urlencode(rendered, doseq=True)
+
+
+def _redact_textual_url_base(
+    base: str, key_predicate=None, auth_predicate=None
+) -> str:
+    match = re.match(
+        r"^(?:(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*):)?(?P<slashes>/*)(?P<rest>.*)$",
+        base,
+    )
+    if match is None:
+        return base
+    scheme = match.group("scheme")
+    slashes = match.group("slashes") or ""
+    if scheme is not None and not slashes:
+        # A bare-userinfo form (``user:pw@host/v1``) is not a scheme-prefixed
+        # URL: keep the whole authority together so the password (including
+        # colons in it) is the part that gets masked.
+        prefix, rest = "", base
+    else:
+        prefix = (scheme + ":" if scheme is not None else "") + slashes
+        rest = match.group("rest")
+    authority, separator, tail = rest.partition("/")
+    if "@" in authority:
+        userinfo, _at, host = authority.rpartition("@")
+        user, colon, _password = userinfo.partition(":")
+        authority = (
+            user + ":<redacted>@" + host if colon else "<redacted>@" + host
+        )
+    tail = _redact_path_credentials(
+        "/" + tail if separator else tail, key_predicate, auth_predicate
+    )
+    if separator:
+        if tail.startswith("/"):
+            tail = tail[1:]
+        return prefix + authority + "/" + tail
+    return prefix + authority
+
+
+def _redact_url_textually(
+    raw: str, key_predicate=None, auth_predicate=None, *, _depth: int = 0
+) -> str:
+    head, fragment_separator, fragment = raw.partition("#")
+    base, query_separator, query = head.partition("?")
+    query = _redact_query_component(
+        query, key_predicate, auth_predicate, _depth=_depth
+    )
+    fragment = _redact_query_component(
+        fragment, key_predicate, auth_predicate, _depth=_depth
+    )
+    base = _redact_textual_url_base(base, key_predicate, auth_predicate)
+    return (
+        base
+        + (query_separator + query if query_separator else "")
+        + (fragment_separator + fragment if fragment_separator else "")
+    )
+
+
+def _redact_url_text(
+    text: str, key_predicate=None, auth_predicate=None, *, _depth: int = 0
+) -> str:
+    """Mask userinfo, path credentials and query/fragment credentials of a URL."""
+    raw = str(text)
+    if _depth > 4:
+        return raw
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return (
+            _redact_url_textually(
+                raw, key_predicate, auth_predicate, _depth=_depth
+            )
+            if _looks_like_url(raw, key_predicate)
+            else raw
+        )
+    if parsed.scheme and parsed.netloc:
+        netloc = parsed.netloc
+        if "@" in netloc:
+            netloc = "<redacted>@" + netloc.rsplit("@", 1)[-1]
+        path = _redact_path_credentials(
+            parsed.path, key_predicate, auth_predicate
+        )
+        query = _redact_query_component(
+            parsed.query, key_predicate, auth_predicate, _depth=_depth
+        )
+        fragment = _redact_query_component(
+            parsed.fragment, key_predicate, auth_predicate, _depth=_depth
+        )
+        return urllib.parse.urlunsplit(
+            (parsed.scheme, netloc, path, query, fragment)
+        )
+    if not _looks_like_url(raw, key_predicate):
+        return raw
+    return _redact_url_textually(
+        raw, key_predicate, auth_predicate, _depth=_depth
     )
 
 

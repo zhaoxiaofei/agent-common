@@ -235,5 +235,129 @@ class JournalAppendRedactionTests(unittest.TestCase):
         self.assertIn("<redacted>", text)
 
 
+
+class _Fixes20261215RecoveryTests(unittest.TestCase):
+    """Regression tests for the 2026-12-15 verified recovery findings."""
+
+    def test_status_detail_and_run_id_are_redacted_in_report_and_manifest(self):
+        import tempfile
+        from pathlib import Path
+
+        rendered = r.render_run_markdown(
+            "run-token=ID",
+            status="failed (token=SECRET)",
+            records=[],
+        )
+        self.assertNotIn("SECRET", rendered)
+        self.assertNotIn("token=ID", rendered)
+        with tempfile.TemporaryDirectory() as directory:
+            journal = r.RecoveryJournal(Path(directory) / "rec", "r1")
+            journal.start()
+            manifest = journal.finalize("failed (token=SECRET)")
+            saved = (Path(directory) / "rec" / "run.json").read_text(encoding="utf-8")
+        self.assertNotIn("SECRET", saved)
+        self.assertNotIn("SECRET", manifest["status_detail"])
+
+    def test_journal_coerced_timestamp_and_ids_are_sanitized(self):
+        md = r.render_run_markdown(
+            "r",
+            status="completed",
+            records=[{
+                "run_id": "r",
+                "event_id": "r-1",
+                "timestamp": "2026-01-01\ntoken=SECRET",
+                "sequence": 1,
+                "code": "X",
+                "tier": 3,
+                "operation": "op",
+                "failure": "f",
+                "recovery_action": "a",
+                "outcome": "recorded",
+            }],
+        )
+        self.assertNotIn("SECRET", md)
+        self.assertNotIn("2026-01-01\ntoken", md)
+        record = r.RecoveryRecord(
+            run_id="r",
+            event_id="e",
+            timestamp="2026-01-01\ntoken=SECRET",
+            sequence=1,
+            code="X",
+            tier=3,
+            operation="op",
+            failure="f",
+            recovery_action="a",
+        )
+        self.assertNotIn("SECRET", record.to_markdown())
+
+    def test_failed_fallback_keeps_the_validation_field(self):
+        controller = r.RecoveryController(run_id="r")
+
+        def fallback(error):
+            raise ValueError("fallback failed")
+
+        def operation(attempt):
+            raise RuntimeError("boom")
+
+        result = controller.run_with_recovery(
+            r.Diagnostic(r.TIER_ERROR, "X", "op", "m"),
+            "retry",
+            operation,
+            max_attempts=1,
+            fallback=fallback,
+            validation="checked",
+        )
+        self.assertEqual(result.record.validation, "checked")
+
+    def test_flush_audit_logs_audit_failure_alerts(self):
+        import tempfile
+        from pathlib import Path
+
+        logs = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            blocker = root / "not-a-dir"
+            blocker.write_text("x", encoding="utf-8")
+            journal = r.RecoveryJournal(
+                blocker, "r1", fallback_directory=root / "fallback"
+            )
+            journal.start()
+            controller = r.RecoveryController(
+                run_id="r1", journal=journal, logger=logs.append
+            )
+            controller.warn("CODE", "op", "msg", recovery_action="x")
+            alerts = controller.flush_audit()
+        self.assertTrue(alerts)
+        self.assertTrue(
+            any("TIER-WARNING-AUDIT_WRITE_FAILED" in line for line in logs)
+        )
+
+    def test_markdown_report_fallback_does_not_create_missing_parents(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            primary = root / "missing" / "RECOVERY.md"
+            fallback = root / "missing-fallback" / "deep" / "RECOVERY.md"
+            with self.assertRaises(r.ReportWriteError):
+                r.MarkdownReport(primary, fallback_path=fallback).upsert_section(
+                    "r1", "body"
+                )
+            self.assertFalse(fallback.parent.exists())
+
+    def test_identical_records_without_event_id_both_survive(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "j"
+            journal = r.RecoveryJournal(path, "r")
+            journal.append({"sequence": 1, "x": "a"})
+            with open(path / "recovery.jsonl", "a", encoding="utf-8") as handle:
+                handle.write('{"sequence": 1, "x": "a"}\n')
+            self.assertEqual(len(journal.records()), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

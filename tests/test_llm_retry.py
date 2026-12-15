@@ -657,5 +657,83 @@ class DshOverlayIdleBoundTests(unittest.TestCase):
         self.assertEqual(int(match.group(1)), 99_000_000)
 
 
+
+class _Fixes20261215RetryProxyTests(unittest.TestCase):
+    """Regression tests for the 2026-12-15 verified retry/proxy findings."""
+
+    def test_deeply_encoded_dot_segments_are_rejected_by_both_proxies(self):
+        from agent_common import llm_retry, proxy
+
+        encoded = "%2e%2e"
+        for _ in range(9):
+            encoded = encoded.replace("%", "%25")
+        for module in (llm_retry, proxy):
+            with self.subTest(module=module.__name__):
+                with self.assertRaises(ValueError):
+                    module._reject_dot_segments("/" + encoded + "/admin")
+        self.assertIs(proxy._reject_dot_segments, llm_retry._reject_dot_segments)
+
+    def test_deep_merge_guards_missing_base_keys(self):
+        from agent_common import proxy
+        from agent_common.errors import ConfigError
+
+        first = {}
+        second = {"a": first}
+        first["b"] = second
+        with self.assertRaises(ConfigError):
+            proxy.deep_merge({}, first)
+        deep = {}
+        cursor = deep
+        for _ in range(100):
+            cursor["k"] = {}
+            cursor = cursor["k"]
+        with self.assertRaises(ConfigError):
+            proxy.deep_merge({}, deep)
+
+    def test_prep_proxy_target_query_keeps_semicolon_parameters_separate(self):
+        from agent_common import llm_retry, proxy
+
+        base, error = proxy.start_prep_proxy(
+            "https://example.com/v1?a=1;b=2", {"x": 1}
+        )
+        self.assertEqual(error, "")
+        try:
+            servers = list(llm_retry._PROXY_REGISTRY.targets(kind="prep"))
+            queries = [getattr(server, "target_query", None) for server in servers]
+        finally:
+            if base:
+                proxy.stop_prep_proxy(base)
+        self.assertIn("a=1&b=2", queries)
+
+    def test_overlay_rejects_non_integer_capacities(self):
+        for context_window, max_tokens in (
+            (10, True),
+            (10.9, 5),
+            ("10", "5"),
+        ):
+            with self.subTest(context_window=context_window, max_tokens=max_tokens):
+                with self.assertRaises(ValueError):
+                    dots_dsh_overlay(
+                        model="m",
+                        base_url="https://host/v1",
+                        context_window=context_window,
+                        max_tokens=max_tokens,
+                    )
+
+    def test_retry_schedule_rejects_falsy_non_mapping_retry(self):
+        for value in ([], "", 0):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    RetrySchedule({"retry": value})
+        self.assertEqual(RetrySchedule({"retry": None}).max_retries, 10)
+
+    def test_proxy_module_doc_example_has_the_right_arity(self):
+        from agent_common import proxy
+
+        doc = proxy.__doc__ or ""
+        self.assertIn('start_prep_proxy("https://host/v1"', doc)
+        self.assertNotIn("start_prep_proxy(selection)", doc)
+
+
 if __name__ == "__main__":
     unittest.main()

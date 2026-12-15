@@ -14,8 +14,9 @@ The two axes are:
 
 The module owns the model catalog, the wire-protocol support matrix, the DSH
 ``--patch`` overlays, the Codex ``-c`` overrides, the Claude Code environment,
-and the request-preparation proxy.  It is a leaf module: standard library plus
-the sibling ``llm_retry`` module.
+and the request-preparation proxy.  It imports the sibling modules ``proxy``,
+``catalog``, ``endpoint``, ``errors``, ``redaction`` and ``llm_retry`` (all part
+of this package) plus the standard library.
 """
 
 from __future__ import annotations
@@ -1600,11 +1601,10 @@ def _endpoint_context(entries: Sequence[Mapping[str, Any]], model: str) -> Optio
             "max_context_tokens",
             "max_input_tokens",
         ):
-            try:
-                value = int(entry.get(key))
-            except (TypeError, ValueError, OverflowError):
-                # ``1e400`` parses to float('inf'), and int(inf) raises
-                # OverflowError rather than ValueError.
+            value = entry.get(key)
+            # Require an exact integer: bool/float/string coercion turned
+            # ``True`` into 1 token and truncated ``10.9`` to 10.
+            if type(value) is not int:
                 continue
             if value > 0:
                 return value
@@ -2205,6 +2205,37 @@ def selection_env(
     return env
 
 
+_KNOWN_HARNESSES = frozenset(
+    {AGENT_HARNESS_DSH, AGENT_HARNESS_GPT_CODEX, AGENT_HARNESS_CLAUDE_CODE}
+)
+
+
+def _pair_problem(harness: Optional[str], model: Optional[str]) -> str:
+    """A harness/model pair mismatch, or '' for unknown/legacy shapes."""
+    canonical_harness = _canonical_harness(harness)
+    if not canonical_harness or canonical_harness not in _KNOWN_HARNESSES:
+        return ""
+    if model is None:
+        return ""
+    text = str(model)
+    canonical_model = _canonical_model(text)
+    if not canonical_model or canonical_model == MODEL_DEFAULT:
+        return ""
+    if (
+        canonical_model not in AGENT_MODELS
+        and not agent_model_is_endpoint(canonical_model)
+    ):
+        # An unknown raw id is a provider override, checked by the caller when
+        # the selection is config-owned.
+        return ""
+    if agent_pair_supported(canonical_harness, canonical_model):
+        return ""
+    return "--agent-harness %r cannot drive --agent-model %r" % (
+        canonical_harness,
+        _redacted_endpoint_text(canonical_model) or "",
+    )
+
+
 def selection_problem(
     selection: Optional[AgentSelection],
     *,
@@ -2230,6 +2261,17 @@ def selection_problem(
         # override must not turn the documented dry-run no-op into an exception.
         return ""
     effective = _effective_selection(selection, raw_model)
+    if raw_model:
+        # Validate the raw override even when the selection is named: a
+        # cross-family model or an unsupported harness pair passed preflight
+        # and failed only when the patch was generated.
+        try:
+            _reject_cross_family_raw_model(selection, raw_model)
+        except ConfigError as exc:
+            return str(exc)
+        pair_problem = _pair_problem(selection.harness, raw_model)
+        if pair_problem:
+            return pair_problem
     if effective.model is None:
         if not raw_model:
             return ""
@@ -2239,6 +2281,11 @@ def selection_problem(
             and normalized != MODEL_DEFAULT
             and normalized not in AGENT_MODELS
         ):
+            # A config-owned Codex selection deliberately forwards an unknown
+            # raw provider id (codex_provider_args emits it); reject unknown
+            # ids elsewhere, where the harness profile owns the model choice.
+            if _canonical_harness(selection.harness) == AGENT_HARNESS_GPT_CODEX:
+                return ""
             return (
                 "unknown model %r; use one of %s, or an http(s) "
                 "chat-completions endpoint URL"
@@ -2256,6 +2303,13 @@ def selection_problem(
         return str(exc)
     family = settings["family"]
     if family == "endpoint":
+        # Run the same capacity/base-URL validation dsh_patch_text enforces.
+        try:
+            dsh_patch_text(
+                effective, endpoint_api_key_env=endpoint_api_key_env
+            )
+        except ConfigError as exc:
+            return str(exc)
         # Run the same endpoint resolution the live request uses, so an
         # ambiguous listing (or a failed /models probe) is reported here
         # instead of surfacing as a plausible but wrong ``default`` model.
@@ -2364,7 +2418,12 @@ def _non_secret_query(url: Any) -> str:
     except ValueError:
         return ""
     kept = [
-        (key, value)
+        (
+            key,
+            _redaction._redact_value_text(
+                value, _credential_key, _redaction._authorization_key
+            ),
+        )
         for key, value in _query_pairs(parsed.query)
         if not _secret_query_key(key)
     ]
@@ -2469,6 +2528,15 @@ def dsh_patch_text(
     if (selection.model is None or selection.is_default) and not raw_model:
         # The CLI owns the model; the harness profile's own entry selects it.
         return ""
+    # Validate the effective harness/model pair for both a named selection and
+    # a raw override.  Legacy/sentinel raw overrides used to bypass this check
+    # and emitted a provider patch for a model their harness cannot drive.
+    for candidate_model in (selection.model, raw_model):
+        if not candidate_model:
+            continue
+        pair_problem = _pair_problem(selection.harness, candidate_model)
+        if pair_problem:
+            raise ConfigError(pair_problem)
     settings = _provider_family_settings(selection)
     family = settings["family"]
     raw_info: Dict[str, Any] = {}

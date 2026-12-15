@@ -221,5 +221,34 @@ class CommitFileTests(unittest.TestCase):
         self.assertEqual(record["source"], "unknown")
 
 
+
+class _Fixes20261215VersionTests(unittest.TestCase):
+    """Regression test for the 2026-12-15 non-UTF8 VERSION finding."""
+
+    def test_a_non_utf8_version_file_falls_back_to_zero(self):
+        import subprocess
+        import sys
+
+        package = Path(__file__).resolve().parents[1] / "agent_common"
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "agent_common"
+            target.mkdir()
+            shutil.copy2(package / "__init__.py", target / "__init__.py")
+            (target / "VERSION").write_bytes(b"\xff\xfe0.9")
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    "import sys; sys.path.insert(0, %r); import agent_common; "
+                    "print(agent_common.VERSION)" % directory,
+                ],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout.strip(), "0.0.0")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1717,5 +1717,73 @@ class CatalogAnnotationTests(unittest.TestCase):
         self.assertTrue(typing.get_type_hints(catalog.overlay_catalog))
 
 
+
+class _Fixes20261215ModelRuntimeTests(unittest.TestCase):
+    """Regression tests for the 2026-12-15 verified selection findings."""
+
+    def test_config_owned_codex_accepts_an_unknown_raw_model(self):
+        selection = model_runtime.resolve_agent_selection(legacy_agent="codex")
+        self.assertEqual(
+            model_runtime.selection_problem(selection, raw_model="o3-mini"), ""
+        )
+        dsh_selection = model_runtime.AgentSelection(harness="dsh", model=None)
+        self.assertNotEqual(
+            model_runtime.selection_problem(dsh_selection, raw_model="no-such"), ""
+        )
+
+    def test_selection_problem_rejects_cross_family_raw_model(self):
+        selection = model_runtime.resolve_agent_selection(
+            harness="dsh", model="qwen38-27b"
+        )
+        self.assertNotEqual(
+            model_runtime.selection_problem(
+                selection, raw_model="deepseek-flash"
+            ),
+            "",
+        )
+
+    def test_raw_model_override_validates_the_harness_pair(self):
+        selection = model_runtime.resolve_agent_selection(legacy_agent="codex")
+        self.assertNotEqual(
+            model_runtime.selection_problem(selection, raw_model="claude-opus"),
+            "",
+        )
+        with self.assertRaises(model_runtime.ConfigError):
+            model_runtime.dsh_patch_text(selection, raw_model="claude-opus")
+
+    def test_selection_problem_endpoint_checks_capacities(self):
+        with mock.patch.dict(
+            os.environ, {"PAPER_AGENT_MAX_TOKENS": "-5"}, clear=True
+        ):
+            selection = model_runtime.resolve_agent_selection(
+                harness="dsh",
+                model="https://127.0.0.1:1/v1",
+                model_name="m",
+            )
+            problem = model_runtime.selection_problem(selection)
+        self.assertIn("max tokens must be positive", problem)
+
+    def test_endpoint_context_requires_an_exact_integer(self):
+        for value in (True, "10", 10.9, 1e400):
+            with self.subTest(value=value):
+                self.assertIsNone(
+                    model_runtime._endpoint_context(
+                        [{"id": "x", "context_length": value}], "x"
+                    )
+                )
+        self.assertEqual(
+            model_runtime._endpoint_context(
+                [{"id": "x", "context_length": 10}], "x"
+            ),
+            10,
+        )
+
+    def test_module_docstring_names_the_sibling_imports(self):
+        doc = model_runtime.__doc__ or ""
+        self.assertNotIn("leaf module", doc)
+        for name in ("proxy", "catalog", "endpoint", "errors", "redaction", "llm_retry"):
+            self.assertIn(name, doc)
+
+
 if __name__ == "__main__":
     unittest.main()

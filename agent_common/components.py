@@ -250,7 +250,7 @@ def read_manifest(root: Path) -> Optional[Dict[str, Any]]:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise config_error("cannot read %s: %s" % (path, exc)) from None
     try:
         document = json.loads(text)
@@ -325,8 +325,20 @@ def write_manifest(
     document["repos"] = [_manifest_row(row) for row in components]
     path = root / MANIFEST_NAME
     temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(document, indent=2, sort_keys=False) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    try:
+        temporary.write_text(
+            json.dumps(document, indent=2, sort_keys=False) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+    finally:
+        # A failed os.replace (for example the destination is a directory)
+        # must not leave the temporary sibling in the copy root.
+        try:
+            if temporary.exists():
+                temporary.unlink()
+        except OSError:
+            pass
     return document
 
 

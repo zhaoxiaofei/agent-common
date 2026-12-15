@@ -46,7 +46,7 @@ def _read_version() -> str:
     """
     try:
         text = (_HERE / "VERSION").read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeError):
         return "0.0.0"
     return text or "0.0.0"
 

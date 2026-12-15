@@ -278,5 +278,200 @@ class FrozensetExtensionTests(unittest.TestCase):
         )
 
 
+
+class _Fixes20261215RedactionTests(unittest.TestCase):
+    """Regression tests for the 2026-12-15 verified redaction findings."""
+
+    def test_quoted_assignments_are_escape_aware(self):
+        payload = r'{"api_key": "abc\"def"}'
+        for name, redactor in (
+            ("recovery", recovery.redact_text),
+            ("endpoint", endpoint._redact_free_text_credentials),
+            ("model_runtime", model_runtime._redacted_endpoint_text),
+        ):
+            with self.subTest(redactor=name):
+                redacted = redactor(payload)
+                self.assertNotIn("def", redacted)
+                self.assertEqual(json.loads(redacted), {"api_key": "<redacted>"})
+
+    def test_bare_userinfo_forms_are_redacted_consistently(self):
+        import check_cross_repo_consistency
+        from agent_common import dsh_events
+
+        for value in ("user:p:w@host/v1", "user:pw@[bad/v1", "TOKEN@host/v1"):
+            with self.subTest(value=value):
+                redacted = recovery.redact_text("connect %s failed" % value)
+                self.assertNotIn(value, redacted)
+                self.assertNotIn("p:w", redacted)
+                self.assertNotIn("TOKEN", redacted)
+        self.assertEqual(endpoint.endpoint_credentials("TOKEN@host/v1"), "userinfo")
+        self.assertEqual(
+            endpoint.split_endpoint_credentials("TOKEN@host/v1"),
+            ("host/v1", "TOKEN"),
+        )
+        # Plain @-containing model ids and addresses stay readable.
+        for value in ("user@host/model", "meta-llama@3-8b", "contact user@example.com"):
+            with self.subTest(value=value):
+                self.assertEqual(recovery.redact_text(value), value)
+        self.assertNotIn(
+            "p:w",
+            check_cross_repo_consistency._redacted_text("connect user:p:w@host/v1 failed"),
+        )
+        failure = dsh_events.classify_turn_end(
+            {"type": "turn_end", "status": "error",
+             "message": "connect user:p:w@host/v1 failed"}
+        )
+        self.assertNotIn("p:w", failure.message)
+
+    def test_path_credentials_are_extracted_and_removed_not_redacted_literal(self):
+        from agent_common import llm_retry
+
+        safe, secret = endpoint.split_endpoint_credentials(
+            "https://host/v1/api_key=SECRET"
+        )
+        self.assertEqual(safe, "https://host/v1")
+        self.assertEqual(secret, "SECRET")
+        self.assertEqual(endpoint.endpoint_base("https://host/v1/api_key=SECRET"),
+                         "https://host/v1")
+        self.assertEqual(endpoint.redact_endpoint_url("https://host/v1/api_key=SECRET"),
+                         "https://host/v1")
+        selection = model_runtime.resolve_agent_selection(
+            harness="dsh", model="https://host/v1/api_key=SECRET"
+        )
+        patch = model_runtime.dsh_patch_text(selection)
+        self.assertNotIn("SECRET", patch)
+        self.assertNotIn("<redacted>", patch)
+        self.assertIn('baseURL: "https://host/v1"', patch)
+        self.assertNotIn("SECRET", json.dumps(selection.to_record()))
+        self.assertNotIn("SECRET", llm_retry.RetryProxy(
+            "https://host/v1/api_key=SECRET").upstream_base)
+
+    def test_percent_encoded_path_credentials_are_scrubbed_everywhere(self):
+        from agent_common import llm_retry
+
+        for url in (
+            "https://host/v1/api%5Fkey=SECRET",
+            "https://host/v1/api_key%3DSECRET",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(endpoint.endpoint_base(url), "https://host/v1")
+                self.assertEqual(endpoint.redact_endpoint_url(url), "https://host/v1")
+                self.assertEqual(recovery.redact_text(url), "https://host/v1")
+                self.assertEqual(llm_retry._overlay_base_url(url), "https://host/v1")
+                self.assertNotIn(
+                    "SECRET",
+                    llm_retry.RetryProxy(url).upstream_base,
+                )
+                _safe, secret = endpoint.split_endpoint_credentials(url)
+                self.assertEqual(secret, "SECRET")
+
+    def test_credentials_inside_non_secret_query_values_are_scrubbed(self):
+        from agent_common import llm_retry
+
+        raw = "https://host/v1?redirect=api_key=SECRET&next=https://user:pw@evil/v1"
+        redacted = recovery.redact_text(raw)
+        self.assertNotIn("SECRET", redacted)
+        self.assertNotIn("pw", redacted)
+        self.assertNotIn(
+            "SECRET",
+            model_runtime._normalized_patch_base_url(
+                "https://host/v1?redirect=api_key=SECRET"
+            ),
+        )
+        safe, _secret = endpoint.split_endpoint_credentials(
+            "https://host/v1?redirect=api_key=SECRET"
+        )
+        self.assertNotIn("SECRET", safe)
+        with self.assertRaises(ValueError):
+            llm_retry.RetryProxy("https://host/v1?redirect=api_key=SECRET")
+        overlay = llm_retry.dots_dsh_overlay(
+            model="m",
+            base_url="https://host/v1?redirect=api_key=SECRET",
+            context_window=100,
+            max_tokens=10,
+        )
+        self.assertNotIn("SECRET", overlay)
+
+    def test_cli_flag_without_value_does_not_mask_the_next_option(self):
+        self.assertEqual(
+            recovery.redact_text("run --api-key --verbose"),
+            "run --api-key --verbose",
+        )
+        redacted = recovery.redact_text('--api-key "abc\\"def"')
+        self.assertNotIn("def", redacted)
+        self.assertIn("<redacted>", redacted)
+
+    def test_path_credentials_past_the_decoding_bound_do_not_leak(self):
+        import functools
+        import urllib.parse
+        from agent_common import llm_retry
+
+        def encode_layers(layers):
+            return functools.reduce(
+                lambda text, _layer: urllib.parse.quote(text, safe=""),
+                range(layers),
+                "api_key=SECRET",
+            )
+
+        for layers in (17, 24):
+            url = "https://host/v1/" + encode_layers(layers)
+            with self.subTest(layers=layers):
+                self.assertEqual(endpoint.endpoint_base(url), "https://host/v1")
+                self.assertEqual(
+                    endpoint.redact_endpoint_url(url), "https://host/v1"
+                )
+                self.assertEqual(recovery.redact_text(url), "https://host/v1")
+                self.assertEqual(
+                    llm_retry._overlay_base_url(url), "https://host/v1"
+                )
+                self.assertNotIn(
+                    "SECRET", llm_retry.RetryProxy(url).upstream_base
+                )
+                overlay = llm_retry.dots_dsh_overlay(
+                    model="m",
+                    base_url=url,
+                    context_window=100,
+                    max_tokens=10,
+                )
+                self.assertNotIn("SECRET", overlay)
+                safe, secret = endpoint.split_endpoint_credentials(url)
+                self.assertNotIn("SECRET", safe)
+                self.assertEqual(secret, "SECRET")
+
+        deeply_encoded = "https://host/v1/" + encode_layers(80)
+        with self.subTest(layers=80):
+            self.assertEqual(
+                endpoint.endpoint_base(deeply_encoded), "https://host/v1"
+            )
+            self.assertEqual(
+                endpoint.redact_endpoint_url(deeply_encoded), "https://host/v1"
+            )
+            self.assertEqual(
+                recovery.redact_text(deeply_encoded), "https://host/v1"
+            )
+            self.assertEqual(
+                llm_retry._overlay_base_url(deeply_encoded), "https://host/v1"
+            )
+            self.assertNotIn(
+                "SECRET", llm_retry.RetryProxy(deeply_encoded).upstream_base
+            )
+            safe, _secret = endpoint.split_endpoint_credentials(deeply_encoded)
+            self.assertNotIn("SECRET", safe)
+
+    def test_nested_url_query_values_are_bounded_and_not_reencoded(self):
+        for base in ("https://h/?x=", "//h/?x="):
+            with self.subTest(base=base):
+                deep = base * 300 + "end"
+                self.assertEqual(redaction._redact_value_text(deep), deep)
+                nested = base * 50 + "end"
+                self.assertEqual(redaction._redact_value_text(nested), nested)
+                self.assertEqual(recovery.redact_text(nested), nested)
+
+    def test_query_carries_credential_doc_matches_malformed_escaping(self):
+        doc = redaction.query_carries_credential.__doc__ or ""
+        self.assertIn("%ZZ", doc)
+        self.assertNotIn("no pairs found", doc)
+
+
 if __name__ == "__main__":
     unittest.main()

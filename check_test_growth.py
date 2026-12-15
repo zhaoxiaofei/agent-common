@@ -52,20 +52,34 @@ def is_run_named(path: Path) -> bool:
     return bool(_RUN_NAME.match(path.name))
 
 
-#: Run/scratch trees whose copied test files are never part of the maintained
-#: suite (the same names conftest.py prunes from pytest collection).
-_RUN_DIRS = frozenset({"debug_runs", "tmp", ".tmp", "results", "logs", ".git", "__pycache__"})
+#: Run/scratch roots whose copied test files are never part of the maintained
+#: suite (the same names conftest.py prunes from pytest collection).  They are
+#: excluded only at the repository/scan root, not when a directory happens to
+#: be named ``tmp``/``results``/``logs`` deeper in the tree (a new module under
+#: ``tests/tmp/`` is collected by the suite and must stay visible here).
+_RUN_ROOTS = frozenset({"debug_runs", "tmp", ".tmp", "results", "logs"})
+_ALWAYS_SKIP_DIRS = frozenset({".git", "__pycache__"})
+
+
+def _excluded_roots(directory: Path) -> tuple:
+    directory = Path(directory)
+    base = directory.parent if directory.name == "tests" else directory
+    return tuple((base / name).resolve() for name in _RUN_ROOTS)
 
 
 def _test_modules(directory: Path) -> list:
     """Every ``test_*.py`` below ``directory``, excluding run/scratch trees."""
     directory = Path(directory)
+    excluded = _excluded_roots(directory)
     modules = []
     for path in sorted(directory.rglob("test_*.py")):
         if not path.is_file():
             continue
         relative = path.relative_to(directory)
-        if any(part in _RUN_DIRS for part in relative.parts[:-1]):
+        if any(part in _ALWAYS_SKIP_DIRS for part in relative.parts[:-1]):
+            continue
+        resolved = path.resolve()
+        if any(root == resolved or root in resolved.parents for root in excluded):
             continue
         modules.append(path)
     return modules

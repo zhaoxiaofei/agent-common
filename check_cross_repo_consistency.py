@@ -295,10 +295,11 @@ def _redacted(value: Any) -> Any:
 
 _URL_PATTERN = re.compile(
     r"(?i)(?:[A-Za-z][A-Za-z0-9+.\-]*://|(?<![\w:/])//)[^\s'\"]+"
-    # A bare-userinfo endpoint in probe text (``user:pw@host``) has no scheme;
-    # requiring the colon keeps an e-mail address and ``mailto:`` out.
-    r"|(?<![\w:/@])[A-Za-z0-9._~%+\-]+:[^\s:@/]+@[A-Za-z0-9.\-]+"
-    r"(?::\d+)?(?:[/?#][^\s'\"]*)?"
+    # Bare-userinfo candidates (colon-password forms, including a password
+    # with ``:``/``@``, malformed hosts, and scheme-less gateway tokens).  The
+    # shared predicate filters out e-mail addresses and ``@``-containing model
+    # ids so they stay readable.
+    r"|(?<![\w:/@])[A-Za-z0-9._~%+\-]+[:@][^\s'\"]*"
 )
 
 #: Address-like URI schemes, not endpoint userinfo; ``_redacted_text`` must not
@@ -314,6 +315,13 @@ def _redacted_text(text: str) -> str:
         raw = match.group(0)
         if _OPAQUE_TEXT_SCHEME.match(raw):
             return raw
+        try:
+            from agent_common.redaction import _looks_like_url
+
+            if not _looks_like_url(raw):
+                return raw
+        except Exception:  # pragma: no cover - fallback keeps redacting
+            pass
         return str(_redacted(raw))
 
     return _URL_PATTERN.sub(_replace, text)
