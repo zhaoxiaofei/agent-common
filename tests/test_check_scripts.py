@@ -644,6 +644,138 @@ class MakefileScratchTests(unittest.TestCase):
 
 
 
+class DiagnosticUrlRedactionTests(unittest.TestCase):
+    """F04: diagnostics must not print credentials embedded in query values."""
+
+    def test_embedded_credentials_in_query_values_are_scrubbed(self):
+        redactors = (
+            ("catalog", check_model_catalog._redacted_url),
+            ("cross", check_cross_repo_consistency._redacted),
+        )
+        for value in (
+            "https://host:99999/v1?redirect=api_key=SECRET",
+            "https:///v1?redirect=api_key=SECRET",
+        ):
+            for name, redactor in redactors:
+                with self.subTest(value=value, redactor=name):
+                    rendered = redactor(value)
+                    self.assertIsInstance(rendered, str)
+                    self.assertNotIn("SECRET", rendered)
+
+
+class MakefileReadOnlyChecksTests(unittest.TestCase):
+    """F12: the checks target must compile in memory, not write __pycache__."""
+
+    def test_checks_succeeds_on_a_read_only_tree_without_bytecode(self):
+        make = shutil.which("make")
+        if make is None:
+            self.skipTest("make is not installed")
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory) / "agent-common"
+            tree.mkdir()
+            shutil.copy2(root / "Makefile", tree / "Makefile")
+            (tree / "agent_common").mkdir()
+            (tree / "agent_common" / "__init__.py").write_text(
+                "VALUE = 1\n", encoding="utf-8"
+            )
+            (tree / "tests").mkdir()
+            (tree / "tests" / "test_sample.py").write_text(
+                "import unittest\n"
+                "class Sample(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            for script in (
+                "check_model_catalog.py",
+                "check_llm_policy.py",
+                "check_test_growth.py",
+                "check_repo_commits.py",
+            ):
+                (tree / script).write_text(
+                    "import sys\nsys.exit(0)\n", encoding="utf-8"
+                )
+            paths = [tree, *tree.rglob("*")]
+            for path in paths:
+                path.chmod(path.stat().st_mode & ~0o222)
+            try:
+                env = dict(os.environ)
+                env["TMPDIR"] = "/tmp"
+                completed = subprocess.run(
+                    [make, "-C", str(tree), "checks"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+            finally:
+                for path in reversed(paths):
+                    path.chmod(path.stat().st_mode | 0o200)
+            self.assertEqual(
+                completed.returncode,
+                0,
+                completed.stdout + completed.stderr,
+            )
+            self.assertFalse((tree / "agent_common" / "__pycache__").exists())
+
+    def test_checks_do_not_write_bytecode_into_a_writable_checkout(self):
+        make = shutil.which("make")
+        if make is None:
+            self.skipTest("make is not installed")
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory) / "agent-common"
+            tree.mkdir()
+            shutil.copy2(root / "Makefile", tree / "Makefile")
+            (tree / "agent_common").mkdir()
+            (tree / "agent_common" / "__init__.py").write_text(
+                "VALUE = 1\n", encoding="utf-8"
+            )
+            (tree / "tests").mkdir()
+            (tree / "tests" / "test_sample.py").write_text(
+                "import unittest\n"
+                "class Sample(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            (tree / "check_model_catalog.py").write_text(
+                "import sys\n"
+                "import agent_common\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            for script in (
+                "check_llm_policy.py",
+                "check_test_growth.py",
+                "check_repo_commits.py",
+            ):
+                (tree / script).write_text(
+                    "import sys\nsys.exit(0)\n", encoding="utf-8"
+                )
+            env = dict(os.environ)
+            env.pop("PYTHONDONTWRITEBYTECODE", None)
+            env["TMPDIR"] = "/tmp"
+            completed = subprocess.run(
+                [make, "-C", str(tree), "checks"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(
+                completed.returncode,
+                0,
+                completed.stdout + completed.stderr,
+            )
+            self.assertEqual(
+                list(tree.rglob("__pycache__")),
+                [],
+                "make checks wrote bytecode into the checkout",
+            )
+
+
 class _Fixes20261215TestGrowthTests(unittest.TestCase):
     """Regression test for the 2026-12-15 verified test-growth finding."""
 

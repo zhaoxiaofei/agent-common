@@ -45,6 +45,7 @@ from .llm_retry import (
     _append_merged_query as _append_query,
     _forwardable_request_headers,
     _forwardable_response_headers,
+    _query_carries_credential,
     _read_request_body,
     _reject_dot_segments,
     _relay_response_body,
@@ -198,10 +199,9 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
         # The configured target was checked at startup, but the client's own query
         # was forwarded verbatim: ``?api_key=SECRET`` reached the provider even though
         # the documented guarantee says a credential-bearing query is never forwarded.
-        if any(
-            _secret_query_key(key)
-            for key, _value in _query_pairs(parsed_path.query)
-        ):
+        # Share the retry proxy's predicate so a credential embedded in a non-secret
+        # parameter value (``?x=api_key=SECRET``) is refused by both proxies.
+        if _query_carries_credential(parsed_path.query):
             raise ValueError(
                 "request target must not carry a credential-bearing query parameter"
             )

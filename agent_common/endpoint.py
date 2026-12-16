@@ -106,10 +106,15 @@ def _carries_unparsed_credential(text: str) -> bool:
     # scheme-less path and the old predicate dropped the fragment before
     # scanning it, so the secret reached to_record() and dsh_patch_text().
     for candidate in (query, fragment):
-        if candidate and any(
-            _credential_key(key) for key, _value in _query_pairs(candidate)
-        ):
-            return True
+        if not candidate:
+            continue
+        for key, value in _query_pairs(candidate):
+            if _credential_key(key):
+                return True
+            if value and _redaction._redact_value_text(
+                value, _credential_key, _authorization_key
+            ) != value:
+                return True
     return False
 
 def _usable_textual_authority(authority: str) -> bool:
@@ -156,6 +161,27 @@ def _textual_endpoint_secret(text: str) -> str:
                 return value
     return ""
 
+def _embedded_value_secret(value: str) -> str:
+    """The first credential assignment embedded in a non-secret query value."""
+    text = str(value or "")
+    if not text:
+        return ""
+    redacted, secrets = _redaction._replace_assignments(
+        text, _credential_key, _authorization_key, collect=True
+    )
+    if redacted == text:
+        return ""
+    return secrets[0] if secrets else ""
+
+
+def _first_embedded_query_secret(component: str) -> str:
+    """The first secret embedded in a query/fragment parameter value."""
+    for _key, value in _query_pairs(component):
+        found = _embedded_value_secret(value)
+        if found:
+            return found
+    return ""
+
 _DIAGNOSTIC_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
 
 #: Shared free-text assignment and Authorization matchers.
@@ -189,9 +215,11 @@ def split_endpoint_credentials(url: str) -> Tuple[str, str]:
     gateway credential.  A child process's argv is world-readable, so the
     credential must not stay there.  The returned URL keeps the scheme, host,
     port, path, fragment and every non-secret query parameter (notably
-    ``model=``); the first userinfo/query credential is returned for the
-    documented ``PAPER_AGENT_MODEL_API_KEY`` channel.  A URL with no
-    credential is returned unchanged with an empty secret.
+    ``model=``); the first userinfo, path or query/fragment credential
+    (including one embedded in a non-secret parameter value) is returned for the
+    documented ``PAPER_AGENT_MODEL_API_KEY`` channel.  A usable http(s) URL with
+    no credential is returned unchanged with an empty secret; a non-http or
+    scheme-relative URL is always sanitized.
 
     Example:
         ``split_endpoint_credentials("https://user:pw@host/v1?model=m")`` returns
@@ -216,10 +244,21 @@ def split_endpoint_credentials(url: str) -> Tuple[str, str]:
         # ``user:pw@host/v1`` parses with scheme "user" and no netloc, so the
         # old ``endpoint_credentials`` check missed it and returned the raw
         # credential; detect it textually and carry the secret separately.
+        # Path credentials and credentials embedded in a non-secret query/fragment
+        # value are sanitized and extracted here too, not returned verbatim.
         secret = _textual_endpoint_secret(text)
-        if secret or endpoint_credentials(text) or _carries_unparsed_credential(text):
-            return _safe_endpoint_text(text), secret
-        return text, ""
+        if not secret:
+            _path, path_secrets = _redaction._redact_path_and_extract(
+                parsed.path, _credential_key, _authorization_key
+            )
+            if path_secrets:
+                secret = path_secrets[0]
+        if not secret:
+            secret = (
+                _first_embedded_query_secret(parsed.query)
+                or _first_embedded_query_secret(parsed.fragment)
+            )
+        return _safe_endpoint_text(text), secret
     secret = ""
     netloc = parsed.netloc
     if "@" in netloc:
@@ -244,15 +283,14 @@ def split_endpoint_credentials(url: str) -> Tuple[str, str]:
                     secret = value
                 continue
             # A credential embedded in an ordinary parameter's value is
-            # scrubbed before the URL is persisted/forwarded.
-            kept.append(
-                (
-                    key,
-                    _redaction._redact_value_text(
-                        value, _credential_key, _authorization_key
-                    ),
-                )
+            # scrubbed before the URL is persisted/forwarded, and its secret is
+            # extracted instead of silently dropped.
+            scrubbed = _redaction._redact_value_text(
+                value, _credential_key, _authorization_key
             )
+            if not secret and scrubbed != value:
+                secret = _embedded_value_secret(value)
+            kept.append((key, scrubbed))
     query = urllib.parse.urlencode(kept) if kept else ""
     fragment = parsed.fragment
     if fragment:
@@ -273,6 +311,8 @@ def split_endpoint_credentials(url: str) -> Tuple[str, str]:
             )
             if scrubbed != value:
                 changed = True
+                if not secret:
+                    secret = _embedded_value_secret(value)
             kept_fragment.append((key, scrubbed))
         if changed:
             fragment = urllib.parse.urlencode(kept_fragment) if kept_fragment else ""
@@ -297,7 +337,8 @@ def endpoint_credentials(url: str) -> str:
     separately through ``--agent-model-api-key`` / the key environment.  Run
     records are redacted by ``to_record``; the rejection is about the live
     request, not about persisting the value.  A non-secret query parameter such
-    as ``?model=`` stays allowed.
+    as ``?model=`` stays allowed; one whose value embeds a credential assignment
+    (``?redirect=api_key=secret``) is reported and rejected too.
 
     Example:
         ``endpoint_credentials("https://host/v1?api_key=x")`` returns
@@ -320,12 +361,20 @@ def endpoint_credentials(url: str) -> str:
     # URL an ``@`` in the first path segment is a path character, not userinfo.
     if not parsed.netloc and _textual_userinfo_is_credential(str(url or "")):
         return "userinfo"
-    for key, _value in _query_pairs(parsed.query):
+    for key, value in _query_pairs(parsed.query):
         if _credential_key(key):
             return "query parameter %r" % key
-    for key, _value in _query_pairs(parsed.fragment):
+        if value and _redaction._redact_value_text(
+            value, _credential_key, _authorization_key
+        ) != value:
+            return "query parameter %r carries an embedded credential" % key
+    for key, value in _query_pairs(parsed.fragment):
         if _credential_key(key):
             return "fragment parameter %r" % key
+        if value and _redaction._redact_value_text(
+            value, _credential_key, _authorization_key
+        ) != value:
+            return "fragment parameter %r carries an embedded credential" % key
     return ""
 
 def _stored_endpoint_problem(url: str) -> str:

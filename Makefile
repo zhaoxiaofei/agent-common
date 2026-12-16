@@ -11,6 +11,12 @@
 
 PYTHON ?= python3
 
+# The gate must never write bytecode into the checkout: a read-only source tree
+# makes the compile/import steps fail, and a writable one collects untracked
+# __pycache__ artifacts.  The syntax check below compiles in memory.
+PYTHONDONTWRITEBYTECODE ?= 1
+export PYTHONDONTWRITEBYTECODE
+
 # A writable scratch directory for the suite.  /tmp is preferred: a scratch root
 # *inside* the checkout makes every ``git -C <tmpdir>`` probe in the tests walk
 # up to THIS repository, so a temp checkout looked like a versioned one (a stub
@@ -32,7 +38,7 @@ TEST_TMPDIR_QUOTED = '$(subst ','\'',$(value TEST_TMPDIR))'
 check: checks test version
 
 checks:
-	@$(PYTHON) -m compileall -q agent_common tests
+	@$(PYTHON) -c 'import pathlib; [compile(p.read_text(encoding="utf-8"), str(p), "exec") for root in ("agent_common", "tests") for p in sorted(pathlib.Path(root).rglob("*.py"))]'
 	@$(PYTHON) check_model_catalog.py
 	@$(PYTHON) check_llm_policy.py
 	@$(PYTHON) check_test_growth.py

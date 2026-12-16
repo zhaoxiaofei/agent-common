@@ -1028,12 +1028,13 @@ def record_sequence(item: Any) -> int:
 
     Example: ``record_sequence({"sequence": 3})`` returns ``3``.
 
-    Counterexample: a hand-edited ``{"sequence": "x"}`` returns ``0`` rather
-    than crashing the recovery report or the commit-message renderer.
+    Counterexample: a hand-edited ``{"sequence": "x"}`` or a JSON float that
+    parses to infinity (``1e400``) returns ``0`` rather than crashing the
+    recovery report or the commit-message renderer.
     """
     try:
         return int(item.get("sequence") or 0) if isinstance(item, Mapping) else 0
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 

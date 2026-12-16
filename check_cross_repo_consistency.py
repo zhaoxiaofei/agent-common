@@ -266,17 +266,25 @@ def _redacted(value: Any) -> Any:
     if not isinstance(value, str):
         return value
     try:
+        from agent_common import redaction as _redaction
         from agent_common.model_runtime import _credential_key, redact_endpoint_url
 
         safe = redact_endpoint_url(value)
         parsed = urllib.parse.urlsplit(value)
-        kept = [
-            (key, item)
-            for key, item in urllib.parse.parse_qsl(
-                parsed.query.replace(";", "&"), keep_blank_values=True
+        kept = []
+        for key, item in urllib.parse.parse_qsl(
+            parsed.query.replace(";", "&"), keep_blank_values=True
+        ):
+            if _credential_key(key):
+                continue
+            kept.append(
+                (
+                    key,
+                    _redaction._redact_value_text(
+                        item, _credential_key, _redaction._authorization_key
+                    ),
+                )
             )
-            if not _credential_key(key)
-        ]
         if kept:
             safe += "?" + urllib.parse.urlencode(kept, doseq=True)
         return safe

@@ -43,6 +43,13 @@ def _reap(proc: subprocess.Popen) -> None:
         proc.wait(timeout=5)
     except (subprocess.TimeoutExpired, OSError):
         pass
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 _PARTIAL_CHILD = """
@@ -73,6 +80,17 @@ class CommunicatePayloadTests(unittest.TestCase):
         finally:
             _reap(proc)
         self.assertEqual(caught.exception.output, b"hello-partial\n")
+
+
+class ReapStreamTests(unittest.TestCase):
+    """F14: _reap closes the captured pipes instead of leaking handles."""
+
+    def test_reap_closes_the_captured_pipes(self):
+        proc = _spawn("import time; time.sleep(0.01)", with_input=True)
+        _reap(proc)
+        self.assertTrue(proc.stdin.closed)
+        self.assertTrue(proc.stdout.closed)
+        self.assertTrue(proc.stderr.closed)
 
 
 class ActiveClockGilTests(unittest.TestCase):

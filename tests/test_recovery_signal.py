@@ -346,6 +346,18 @@ class _Fixes20261215RecoveryTests(unittest.TestCase):
                 )
             self.assertFalse(fallback.parent.exists())
 
+    def test_an_infinite_journal_sequence_is_tolerated(self):
+        self.assertEqual(r.record_sequence({"sequence": 1e400}), 0)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "j"
+            path.mkdir()
+            (path / "recovery.jsonl").write_text(
+                '{"event_id":"r-1","sequence":1e400}\n', encoding="utf-8"
+            )
+            journal = r.RecoveryJournal(path, "r")
+            self.assertEqual(len(journal.records()), 1)
+            self.assertEqual(journal.next_event_id(), "r-0002")
+
     def test_identical_records_without_event_id_both_survive(self):
         import tempfile
         from pathlib import Path

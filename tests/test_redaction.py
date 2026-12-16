@@ -14,6 +14,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from agent_common import endpoint, llm_retry, model_runtime, recovery, redaction
 
@@ -391,6 +392,87 @@ class _Fixes20261215RedactionTests(unittest.TestCase):
             max_tokens=10,
         )
         self.assertNotIn("SECRET", overlay)
+
+    def test_non_http_and_scheme_relative_path_credentials_are_split_out(self):
+        cases = {
+            "ftp://host/v1/api_key=SECRET": "ftp://host/v1",
+            "//host/v1/api_key=SECRET": "//host/v1",
+            "host/v1/api_key=SECRET": "host/v1",
+        }
+        for url, expected_safe in cases.items():
+            with self.subTest(url=url):
+                safe, secret = endpoint.split_endpoint_credentials(url)
+                self.assertEqual(safe, expected_safe)
+                self.assertEqual(secret, "SECRET")
+                self.assertNotIn("SECRET", safe)
+
+    def test_embedded_query_credentials_in_non_http_urls_are_split_out(self):
+        for url, expected_safe in (
+            ("ftp://host/v1?redirect=api_key=SECRET", "ftp://host/v1"),
+            ("//host/v1?redirect=api_key=SECRET", "//host/v1"),
+        ):
+            with self.subTest(url=url):
+                safe, secret = endpoint.split_endpoint_credentials(url)
+                self.assertEqual(safe, expected_safe)
+                self.assertEqual(secret, "SECRET")
+                self.assertTrue(endpoint.endpoint_credentials(url))
+
+    def test_embedded_query_and_fragment_credentials_are_reported_and_extracted(self):
+        for url in (
+            "https://host/v1?redirect=api_key=SECRET",
+            "https://host/v1#redirect=api_key=SECRET",
+        ):
+            with self.subTest(url=url):
+                safe, secret = endpoint.split_endpoint_credentials(url)
+                self.assertNotIn("SECRET", safe)
+                self.assertEqual(secret, "SECRET")
+                description = endpoint.endpoint_credentials(url)
+                self.assertIn("embedded credential", description)
+                with mock.patch.object(
+                    model_runtime, "REJECT_ENDPOINT_CREDENTIALS", True
+                ), self.assertRaises(model_runtime.ConfigError) as caught:
+                    model_runtime.resolve_agent_selection(
+                        harness="dsh", model=url
+                    )
+                self.assertIn("--agent-model-api-key", str(caught.exception))
+
+    def test_catalog_overlay_stores_credential_free_non_http_base_urls(self):
+        from agent_common import catalog
+
+        base = json.loads(
+            (PACKAGE / "model_catalog.json").read_text(encoding="utf-8")
+        )
+        for url in (
+            "ftp://gateway.example/v1/api_key=SECRET",
+            "//gateway.example/v1/api_key=SECRET",
+            "//gateway.example/v1?redirect=api_key=SECRET",
+        ):
+            with self.subTest(url=url):
+                document = json.loads(json.dumps(base))
+                for entry in document["models"]:
+                    if entry["id"] == "dots3-note-prev":
+                        entry["base_url"] = url
+                mapping = {
+                    "qwen38-27b": "qwen3.8-27b",
+                    "dots3-note-preview": "dots3-note-prev",
+                    "deepseek-flash": "deepseek-flash",
+                    "gpt-sol": "gpt-6.1-sol",
+                    "claude-opus": "claude-opus-5-5",
+                }
+                table = {
+                    key: {"id": value, "context_window": 1, "max_tokens": 1}
+                    for key, value in mapping.items()
+                }
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "model_catalog.json"
+                    path.write_text(json.dumps(document), encoding="utf-8")
+                    secrets = catalog.overlay_catalog(
+                        table, path, missing_is_fatal=True
+                    )
+                self.assertNotIn(
+                    "SECRET", json.dumps(table["dots3-note-preview"])
+                )
+                self.assertEqual(secrets.get("dots3-note-preview"), "SECRET")
 
     def test_cli_flag_without_value_does_not_mask_the_next_option(self):
         self.assertEqual(

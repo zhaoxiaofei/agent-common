@@ -452,6 +452,38 @@ class PrepProxyTests(unittest.TestCase):
             model_runtime.stop_prep_proxy(base)
             _stop_server(upstream)
 
+    def test_an_embedded_credential_query_in_the_client_request_is_refused(self):
+        class Recorder(BaseHTTPRequestHandler):
+            def log_message(self, *args):  # noqa: A003 - stdlib name
+                return
+
+            def do_GET(self):  # noqa: N802 - stdlib name
+                self.server.path = self.path
+                body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = _start_server(Recorder)
+        upstream.path = None
+        base, error = model_runtime.start_prep_proxy(
+            "http://127.0.0.1:%d/v1" % upstream.server_address[1], {}
+        )
+        self.assertEqual(error, "")
+        try:
+            host, port = _host_port(base)
+            connection = http.client.HTTPConnection(host, port, timeout=5)
+            connection.request("GET", "/v1/chat?x=api_key%3DSECRET")
+            response = connection.getresponse()
+            response.read()
+            connection.close()
+            self.assertEqual(response.status, 400)
+            self.assertIsNone(upstream.path)
+        finally:
+            model_runtime.stop_prep_proxy(base)
+            _stop_server(upstream)
+
     def test_upstream_error_headers_are_forwarded(self):
         class RateLimited(BaseHTTPRequestHandler):
             def log_message(self, *args):  # noqa: A003 - stdlib name
