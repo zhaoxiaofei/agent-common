@@ -345,11 +345,14 @@ turn-end event; test `is not None` when that distinction matters.
 
 ```python
 argv = agent_cli.build_dsh_argv(patch_path="/tmp/model.yml",
-                                extra_args=["--foo", "bar"])
+                                extra_args=["--foo", "bar"],
+                                session_id="session-01234567-89ab-cdef-0123-456789abcdef")
 ```
 
 Counterexample: application flags belong in `extra_args`, not in
-`patch_path`; the launcher treats the patch argument as a file name.
+`patch_path`; the launcher treats the patch argument as a file name.  A
+`session_id` is the exact persisted id and is emitted as the app flag
+`--session-id` before the task args; a missing id starts a fresh session.
 
 ## Compatibility
 

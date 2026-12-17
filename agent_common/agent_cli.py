@@ -21,6 +21,7 @@ def build_dsh_argv(
     profile: str = DSH_DEFAULT_PROFILE,
     patch_path: Optional[str] = None,
     extra_patch_path: Optional[str] = None,
+    session_id: Optional[str] = None,
     extra_args: Sequence[str] = (),
     json_stream: bool = True,
 ) -> List[str]:
@@ -32,7 +33,9 @@ def build_dsh_argv(
 
     Counterexample:
         Do not put application flags in ``patch_path``; the launcher would treat
-        them as a file name.  Put application flags in ``extra_args``.
+        them as a file name.  Put application flags in ``extra_args``.  A
+        ``session_id`` is an app flag (``--session-id``) and must be the exact
+        persisted id, not a display label or a guessed prefix.
     """
     argv: List[str] = [dsh_bin]
     if profile:
@@ -47,6 +50,11 @@ def build_dsh_argv(
     if json_stream:
         # NDJSON on stdout (session/text/tool/final events) instead of the bare final answer.
         argv.append("--json")
+    if session_id:
+        # Adopt one exact persisted Session. The headless app reads its task
+        # from stdin, so the id is an app flag beside `--json`, not a launcher
+        # argument or a positional task.
+        argv += ["--session-id", str(session_id)]
     if isinstance(extra_args, str):
         # ``Sequence[str]`` is also satisfied by a plain string, which used to
         # be iterated into one argv element per character.
