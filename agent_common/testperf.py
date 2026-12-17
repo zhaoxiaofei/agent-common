@@ -31,13 +31,20 @@ initialized; everything else here is the shared implementation.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import json
 import math
 import os
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+
+try:  # POSIX advisory locking; the in-process lock covers non-POSIX hosts.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 #: Where a tmpfs may live.  ``/dev/shm`` is the standard Linux one.
 TMPFS_CANDIDATES = ("/dev/shm", "/run/shm")
@@ -46,6 +53,33 @@ TMPFS_CANDIDATES = ("/dev/shm", "/run/shm")
 TMPFS_MIN_FREE = 4 << 30
 #: Samples kept per task in the duration cache (the median resists one outlier).
 DURATION_SAMPLES = 5
+
+#: Serialises the duration cache read-modify-write inside one process; the
+#: sibling ``flock`` serialises separate processes that share the cache.
+_DURATION_CACHE_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _duration_cache_lock(path: Path):
+    """Hold the process lock and, where POSIX, a sibling-file ``flock``."""
+    with _DURATION_CACHE_LOCK:
+        handle = None
+        if fcntl is not None:
+            try:
+                handle = open(str(path) + ".lock", "a+", encoding="utf-8")
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except OSError:
+                if handle is not None:
+                    handle.close()
+                handle = None
+        try:
+            yield
+        finally:
+            if handle is not None:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                finally:
+                    handle.close()
 
 
 def is_tmpfs(path: Path) -> bool:
@@ -239,51 +273,65 @@ def save_durations(path: Path, measured: Dict[str, Optional[float]],
     if samples < 1:
         raise ValueError("samples must be at least 1")
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(doc, dict):
-            doc = {}
-    except (OSError, ValueError, RecursionError, TypeError):
-        doc = {}
-    for name, secs in measured.items():
-        if secs is None:
-            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    with _duration_cache_lock(path):
         try:
-            number = float(secs)
-        except (OverflowError, TypeError, ValueError):
-            continue
-        if not math.isfinite(number) or number < 0:
-            # A non-finite sample is not valid JSON and must not become an
-            # infinite dispatch estimate; drop it like a corrupt cache entry.
-            continue
-        kept = doc.get(name)
-        if not isinstance(kept, list):
-            kept = []
-        previous = []
-        for value in kept:
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                doc = {}
+        except (OSError, ValueError, RecursionError, TypeError):
+            doc = {}
+        for name, secs in measured.items():
+            if secs is None:
                 continue
             try:
-                previous_value = float(value)
-            except (OverflowError, ValueError):
+                number = float(secs)
+            except (OverflowError, TypeError, ValueError):
                 continue
-            if math.isfinite(previous_value) and previous_value >= 0:
-                previous.append(previous_value)
-        # Keep the newest ``samples - 1`` previous values before appending the
-        # new one.  The old ``[-samples + 1:]`` evaluated to ``[0:]`` for
-        # samples=1, retaining the whole history instead of one value.
-        kept = previous[-(samples - 1):] if samples > 1 else []
-        kept.append(round(number, 1))
-        doc[name] = kept
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(
-            json.dumps(doc, indent=0, sort_keys=True, allow_nan=False),
-            encoding="utf-8",
-        )
-        os.replace(tmp, path)
-    except (OSError, ValueError, RecursionError, TypeError):
-        pass
+            if not math.isfinite(number) or number < 0:
+                # A non-finite sample is not valid JSON and must not become an
+                # infinite dispatch estimate; drop it like a corrupt cache entry.
+                continue
+            kept = doc.get(name)
+            if not isinstance(kept, list):
+                kept = []
+            previous = []
+            for value in kept:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    continue
+                try:
+                    previous_value = float(value)
+                except (OverflowError, ValueError):
+                    continue
+                if math.isfinite(previous_value) and previous_value >= 0:
+                    previous.append(previous_value)
+            # Keep the newest ``samples - 1`` previous values before appending the
+            # new one.  The old ``[-samples + 1:]`` evaluated to ``[0:]`` for
+            # samples=1, retaining the whole history instead of one value.
+            kept = previous[-(samples - 1):] if samples > 1 else []
+            kept.append(round(number, 1))
+            doc[name] = kept
+        tmp = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+            )
+            tmp = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        doc, indent=0, sort_keys=True, allow_nan=False
+                    )
+                )
+            os.replace(tmp, path)
+        except (OSError, ValueError, RecursionError, TypeError):
+            if tmp is not None:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
 
 def dispatch_order(names: List[str], estimates: Dict[str, float]) -> List[str]:

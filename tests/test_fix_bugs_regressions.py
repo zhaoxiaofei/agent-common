@@ -6,6 +6,7 @@ import contextlib
 import http.client
 import io
 import json
+import multiprocessing
 import os
 import shutil
 import socket
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1283,6 +1285,470 @@ class DshEventPathCredentialRegressionTests(unittest.TestCase):
         record = failure.as_record()
         self.assertNotIn("SECRET", record["url"])
         self.assertNotIn("SECRET", failure.one_line())
+
+
+class CliFlagRedactionTests(unittest.TestCase):
+    """F01: CLI credential flags are scrubbed by every shared redactor path."""
+
+    def test_cli_flag_secret_is_scrubbed_on_every_public_path(self):
+        secret = "ZzSecret42"
+        command = "--api-key " + secret
+        self.assertNotIn(
+            secret, json.dumps(model_runtime.redact_prep_object({"args": command}))
+        )
+        self.assertNotIn(
+            secret,
+            model_runtime._redacted_endpoint_text(command),
+        )
+        self.assertNotIn(secret, endpoint._redact_free_text_credentials(command))
+        self.assertNotIn(
+            secret,
+            redaction._redact_value_text(command),
+        )
+        selection = model_runtime.AgentSelection(
+            harness="dsh",
+            model="https://host/v1",
+            model_name=command,
+        )
+        self.assertNotIn(secret, json.dumps(selection.to_record()))
+        patch = model_runtime.dsh_patch_text(
+            model_runtime.AgentSelection(
+                harness="dsh", model="https://host/v1?x=--api-key%20" + secret
+            )
+        )
+        self.assertNotIn(secret, patch)
+        safe, _secret = endpoint.split_endpoint_credentials(
+            "https://host/v1?args=--api-key%20" + secret
+        )
+        self.assertNotIn(secret, safe)
+        self.assertNotIn(
+            secret, check_model_catalog._redacted_url(
+                "https://h/v1?x=--api-key%20" + secret
+            )
+        )
+        self.assertNotIn(
+            secret, check_cross_repo_consistency._redacted(
+                "https://h/v1?x=--api-key%20" + secret
+            )
+        )
+        auth = "run --authorization Digest " + secret
+        self.assertNotIn(secret, redaction._redact_value_text(auth))
+        self.assertNotIn(secret, endpoint._redact_free_text_credentials(auth))
+        self.assertNotIn(secret, model_runtime._redacted_endpoint_text(auth))
+
+
+class MappingKeyRedactionTests(unittest.TestCase):
+    """F04: credential-bearing mapping keys are scrubbed, collision-safe."""
+
+    def test_credential_bearing_keys_are_scrubbed(self):
+        secret = "ZzSecret44"
+        redacted = recovery.redact_value(
+            {"api_key=" + secret: "v1", "https://u:%s@host" % secret: "v2"}
+        )
+        self.assertEqual(len(redacted), 2)
+        self.assertEqual(set(redacted.values()), {"v1", "v2"})
+        self.assertNotIn(secret, json.dumps(redacted))
+        diagnostic = recovery.Diagnostic(
+            recovery.TIER_ERROR,
+            "X",
+            "op",
+            "msg",
+            context={"headers": {"https://u:%s@host" % secret: "v"}},
+        )
+        self.assertNotIn(secret, json.dumps(diagnostic.record_context()))
+
+    def test_colliding_redacted_keys_keep_every_value(self):
+        secret = "ZzSecret45"
+        redacted = recovery.redact_value(
+            {"api_key=" + secret: "first", "api_key=<redacted>": "second"}
+        )
+        self.assertEqual(len(redacted), 2)
+        self.assertEqual(set(redacted.values()), {"first", "second"})
+        self.assertNotIn(secret, json.dumps(redacted))
+
+    def test_bytes_credential_key_is_scrubbed(self):
+        secret = "ZzSecret46"
+        redacted = recovery.redact_value(
+            {("api_key=" + secret).encode("utf-8"): "v"}
+        )
+        safe = recovery._json_safe(redacted)
+        self.assertNotIn(secret, json.dumps(safe))
+        self.assertNotIn(secret, repr(redacted))
+
+    def test_journal_never_persists_a_key_credential(self):
+        secret = "ZzSecret47"
+        with tempfile.TemporaryDirectory() as directory:
+            journal = recovery.RecoveryJournal(Path(directory) / "rec", "r")
+            journal.start()
+            journal.append(
+                {
+                    "event_id": "r-0001",
+                    "sequence": 1,
+                    "context": {"https://u:%s@host" % secret: "v"},
+                }
+            )
+            text = (Path(directory) / "rec" / "recovery.jsonl").read_text(
+                encoding="utf-8"
+            )
+        self.assertNotIn(secret, text)
+
+
+class EndpointFragmentCredentialSplitTests(unittest.TestCase):
+    """F05: non-http/scheme-less fragment credentials are split out."""
+
+    def test_non_http_and_scheme_less_fragment_credentials_are_split(self):
+        for url in (
+            "ftp://host/v1#api_key=SECRET",
+            "//host/v1#api_key=SECRET",
+            "host/v1#api_key=SECRET",
+        ):
+            with self.subTest(url=url):
+                safe, secret = endpoint.split_endpoint_credentials(url)
+                self.assertEqual(secret, "SECRET")
+                self.assertNotIn("SECRET", safe)
+
+    def test_malformed_userinfo_keeps_the_documented_empty_secret(self):
+        safe, secret = endpoint.split_endpoint_credentials(
+            "https://user:pw@[bad/v1"
+        )
+        self.assertNotIn("pw", safe)
+        self.assertEqual(secret, "")
+
+
+class DefaultSentinelRawModelTests(unittest.TestCase):
+    """F08: raw model validation applies to both config-owned shapes."""
+
+    def test_unknown_raw_model_on_sentinel_is_rejected_like_model_none(self):
+        for selection in (
+            model_runtime.AgentSelection(harness="dsh", model="default"),
+            model_runtime.AgentSelection(harness="dsh", model=None),
+        ):
+            with self.subTest(model=selection.model):
+                problem = model_runtime.selection_problem(
+                    selection, raw_model="no-such"
+                )
+                self.assertIn("unknown model", problem)
+                with self.assertRaises(model_runtime.ConfigError):
+                    model_runtime.dsh_patch_text(
+                        selection, raw_model="no-such"
+                    )
+
+    def test_raw_default_is_no_override_for_the_bare_sentinel(self):
+        for selection in (
+            model_runtime.AgentSelection(harness="dsh", model="default"),
+            model_runtime.AgentSelection(harness="dsh", model=None),
+        ):
+            with self.subTest(model=selection.model):
+                self.assertEqual(
+                    model_runtime.dsh_patch_text(
+                        selection, raw_model="default"
+                    ),
+                    "",
+                )
+                self.assertEqual(
+                    model_runtime.selection_problem(
+                        selection, raw_model="default"
+                    ),
+                    "",
+                )
+
+    def test_known_raw_model_still_selects_its_provider(self):
+        selection = model_runtime.AgentSelection(
+            harness="dsh", model="default"
+        )
+        patch = model_runtime.dsh_patch_text(
+            selection, raw_model="qwen38-27b"
+        )
+        self.assertIn("provider: qwen", patch)
+
+    def test_config_owned_codex_still_forwards_an_unknown_raw_model(self):
+        for selection in (
+            model_runtime.AgentSelection(harness="gpt-codex", model="default"),
+            model_runtime.AgentSelection(harness="gpt-codex", model=None),
+        ):
+            with self.subTest(model=selection.model):
+                self.assertEqual(
+                    model_runtime.selection_problem(
+                        selection, raw_model="my-gpt-7"
+                    ),
+                    "",
+                )
+
+
+class ModelQueryCredentialRedactionTests(unittest.TestCase):
+    """F09: public model-query helpers never return an embedded credential."""
+
+    def test_credential_bearing_model_query_is_redacted(self):
+        secret = "ZzSecret42"
+        url = "https://h/v1?model=api_key=" + secret
+        self.assertNotIn(secret, endpoint.endpoint_query_model(url))
+        selection = model_runtime.AgentSelection(harness="dsh", model=url)
+        self.assertNotIn(secret, selection.effective_model_id())
+        model_name, _context, _error = model_runtime.resolve_endpoint_model(
+            selection, probe=False
+        )
+        self.assertNotIn(secret, model_name)
+
+    def test_non_credential_model_query_is_unchanged(self):
+        self.assertEqual(
+            endpoint.endpoint_query_model("https://h/v1?model=qwen"), "qwen"
+        )
+
+
+class CorruptCommitFileTests(unittest.TestCase):
+    """F10: an invalid UTF-8 COMMIT file falls back instead of raising."""
+
+    def test_invalid_utf8_commit_file_does_not_crash_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "agent_common"
+            shutil.copytree(
+                Path(__file__).resolve().parents[1] / "agent_common",
+                package,
+                ignore=shutil.ignore_patterns("__pycache__"),
+            )
+            (package / "COMMIT").write_bytes(b"\xff\xfe")
+            code = (
+                "import sys, json\n"
+                "sys.path.insert(0, %r)\n"
+                "from agent_common import describe, source_commit\n"
+                "print(json.dumps({'commit': source_commit(), "
+                "'description': describe()}))\n" % directory
+            )
+            completed = subprocess.run(
+                [sys.executable, "-c", code],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        payload = json.loads(completed.stdout.strip())
+        self.assertTrue(payload["description"]["commit"])
+        self.assertNotIn("UnicodeDecodeError", completed.stderr)
+
+
+class DegradedRunStatusTests(unittest.TestCase):
+    """F14: degraded recovery outcomes cannot be reported as completed."""
+
+    @staticmethod
+    def record(outcome="degraded", **overrides):
+        payload = dict(
+            run_id="r",
+            event_id="e-0001",
+            timestamp="2026-01-01T00:00:00Z",
+            sequence=1,
+            code="PARTIAL_RESULT",
+            tier=2,
+            operation="op",
+            failure="f",
+            recovery_action="a",
+            outcome=outcome,
+            omissions=["omitted"],
+            affected_outputs=["/out"],
+            validation="checked",
+            human_review=(outcome != "retried"),
+        )
+        payload.update(overrides)
+        return recovery.RecoveryRecord(**payload)
+
+    def test_finalize_reconciles_completed_with_degraded_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = recovery.RecoveryJournal(Path(directory) / "rec", "r")
+            journal.start()
+            manifest = journal.finalize(
+                "completed",
+                summary={
+                    "events": 1,
+                    "outcomes": {"degraded": 1},
+                    "review_codes": ["PARTIAL_RESULT"],
+                },
+            )
+            saved = json.loads(
+                (Path(directory) / "rec" / "run.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        self.assertEqual(manifest["status"], "partial")
+        self.assertEqual(saved["status"], "partial")
+        self.assertIn("review", manifest["status_detail"])
+
+    def test_finalize_reconciles_completed_with_degraded_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = recovery.RecoveryJournal(Path(directory) / "rec", "r")
+            journal.start()
+            journal.append(self.record().to_dict())
+            manifest = journal.finalize("completed")
+        self.assertEqual(manifest["status"], "partial")
+
+    def test_render_reconciles_completed_with_degraded_record(self):
+        rendered = recovery.render_run_markdown(
+            "r", status="completed", records=[self.record()]
+        )
+        self.assertIn("Status: **partial**", rendered)
+        self.assertNotIn("Status: **completed**", rendered)
+
+    def test_clean_and_retried_runs_stay_completed(self):
+        rendered = recovery.render_run_markdown(
+            "r",
+            status="completed",
+            records=[self.record(outcome="retried")],
+        )
+        self.assertIn("Status: **completed**", rendered)
+        with tempfile.TemporaryDirectory() as directory:
+            journal = recovery.RecoveryJournal(Path(directory) / "rec", "r")
+            journal.start()
+            manifest = journal.finalize(
+                "completed", summary={"outcomes": {"retried": 1}}
+            )
+        self.assertEqual(manifest["status"], "completed")
+
+
+def _duration_worker(path, prefix, count, start_path):
+    from agent_common import testperf as _testperf
+
+    # A file-based start barrier avoids multiprocessing's /dev/shm-backed
+    # semaphores, which fail in sandboxes with a read-only /dev/shm.
+    deadline = time.monotonic() + 30
+    while not Path(start_path).exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError("start barrier timed out")
+        time.sleep(0.005)
+    for index in range(count):
+        _testperf.save_durations(
+            Path(path), {"%s_%d" % (prefix, index): 1.0}
+        )
+
+
+class ConcurrentDurationCacheTests(unittest.TestCase):
+    """F16: concurrent save_durations calls keep every measurement."""
+
+    def test_concurrent_save_durations_keeps_every_key(self):
+        count = 50
+        workers = 4
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "durations.json"
+            start_path = Path(directory) / "start"
+            processes = [
+                multiprocessing.Process(
+                    target=_duration_worker,
+                    args=(str(path), "proc%d" % index, count, str(start_path)),
+                )
+                for index in range(workers)
+            ]
+            for process in processes:
+                process.start()
+            start_path.write_text("go", encoding="utf-8")
+            for process in processes:
+                process.join(timeout=60)
+                self.assertEqual(process.exitcode, 0)
+            document = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(len(document), workers * count)
+
+
+class RecordRawModelTests(unittest.TestCase):
+    """F17: to_record validates raw overrides and records endpoint routes."""
+
+    def test_cross_family_raw_override_is_rejected_by_to_record(self):
+        selection = model_runtime.AgentSelection(
+            harness="dsh", model="qwen38-27b"
+        )
+        with self.assertRaises(model_runtime.ConfigError):
+            selection.to_record(raw_model="deepseek-flash")
+
+    def test_sentinel_and_none_raw_endpoint_populate_route(self):
+        for model in ("default", None):
+            with self.subTest(model=model):
+                selection = model_runtime.AgentSelection(
+                    harness="dsh", model=model, model_name="custom"
+                )
+                record = selection.to_record(raw_model="https://host/v1")
+                self.assertEqual(record["endpoint"], "https://host/v1")
+                self.assertEqual(record["model_name"], "custom")
+                self.assertEqual(record["id"], "https://host/v1")
+        for model in ("default", None):
+            with self.subTest(model=model):
+                record = model_runtime.AgentSelection(
+                    harness="dsh", model=model
+                ).to_record(raw_model="https://host/v1")
+                self.assertEqual(record["endpoint"], "https://host/v1")
+                self.assertEqual(record["model_name"], "default")
+
+    def test_sentinel_raw_known_model_record_reflects_effective_selection(self):
+        selection = model_runtime.AgentSelection(
+            harness="dsh", model="default"
+        )
+        record = selection.to_record(raw_model="deepseek-flash")
+        self.assertEqual(record["model"], "deepseek-flash")
+        self.assertEqual(record["id"], "deepseek-flash")
+
+
+class RetrySchedulePolicyTypeTests(unittest.TestCase):
+    """F18: only None loads defaults; other non-mappings are errors."""
+
+    def test_falsy_non_mapping_policy_is_rejected(self):
+        for value in ([], "", 0, False):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    llm_retry.RetrySchedule(value)
+
+    def test_none_and_empty_mapping_use_defaults(self):
+        self.assertEqual(llm_retry.RetrySchedule(None).max_retries, 10)
+        self.assertEqual(llm_retry.RetrySchedule({}).max_retries, 10)
+
+
+class FormatDiagnosticRedactionTests(unittest.TestCase):
+    """F19: format_diagnostic redacts credentials like Diagnostic.formatted."""
+
+    def test_format_diagnostic_redacts_credential_message(self):
+        secret = "ZzSecret43"
+        message = "api_key=" + secret
+        rendered = recovery.format_diagnostic(
+            recovery.TIER_ERROR, "X", message
+        )
+        self.assertNotIn(secret, rendered)
+        self.assertIn("<redacted>", rendered)
+        diagnostic = recovery.Diagnostic(
+            recovery.TIER_ERROR, "X", "op", message
+        )
+        self.assertEqual(rendered, diagnostic.formatted)
+        self.assertNotIn(secret, diagnostic.formatted)
+
+
+class CatalogMissingProviderTests(unittest.TestCase):
+    """F23: a catalog omitting provider falls back by family, not DeepSeek."""
+
+    def test_claude_without_provider_routes_to_anthropic(self):
+        entries = {
+            "claude-opus": {
+                key: value
+                for key, value in model_runtime.AGENT_MODELS[
+                    "claude-opus"
+                ].items()
+                if key != "dsh_provider"
+            }
+        }
+        selection = model_runtime.AgentSelection(
+            harness="dsh", model="claude-opus"
+        )
+        with mock.patch.dict(model_runtime.AGENT_MODELS, entries):
+            patch = model_runtime.dsh_patch_text(selection)
+        self.assertIn('provider: "anthropic"', patch)
+
+    def test_gpt_without_provider_routes_to_openai(self):
+        entries = {
+            "gpt-sol": {
+                key: value
+                for key, value in model_runtime.AGENT_MODELS[
+                    "gpt-sol"
+                ].items()
+                if key != "dsh_provider"
+            }
+        }
+        selection = model_runtime.AgentSelection(
+            harness="dsh", model="gpt-sol"
+        )
+        with mock.patch.dict(model_runtime.AGENT_MODELS, entries):
+            patch = model_runtime.dsh_patch_text(selection)
+        self.assertIn('provider: "openai"', patch)
 
 
 if __name__ == "__main__":

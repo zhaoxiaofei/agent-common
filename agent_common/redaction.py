@@ -685,6 +685,7 @@ def _redact_value_text(
         ),
         text,
     )
+    redacted = _redact_cli_flags(redacted, key_predicate, auth_predicate)
     redacted = _redact_text_assignments(redacted, key_predicate, auth_predicate)
     redacted = _BEARER_TOKEN_RE.sub(
         lambda match: _redact_bearer_token(match, key_predicate), redacted

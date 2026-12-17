@@ -461,7 +461,12 @@ class RetrySchedule:
     """
 
     def __init__(self, policy: Optional[Mapping[str, Any]] = None):
-        document = dict(policy or load_policy())
+        if policy is None:
+            document = dict(load_policy())
+        elif not isinstance(policy, Mapping):
+            raise ValueError("the retry policy must be a mapping")
+        else:
+            document = dict(policy)
         retry = document.get("retry")
         if retry is None:
             retry = DEFAULT_POLICY["retry"]

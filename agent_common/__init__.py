@@ -139,7 +139,7 @@ def _resolve() -> Dict[str, str]:
     if not commit:
         try:
             commit = (_HERE / "COMMIT").read_text(encoding="utf-8").strip()
-        except OSError:
+        except (OSError, UnicodeError):
             commit = ""
         source = "file"
     if not commit:

@@ -290,6 +290,68 @@ def review_required(outcome: Any, code: str = "") -> bool:
     return str(outcome or "").strip().lower() not in NO_REVIEW_OUTCOMES
 
 
+def _summary_needs_review(summary: Optional[Mapping[str, Any]]) -> bool:
+    """Whether a recorded run summary states that human review is required."""
+    if not isinstance(summary, Mapping):
+        return False
+    if summary.get("review_codes"):
+        return True
+    outcomes = summary.get("outcomes")
+    if isinstance(outcomes, Mapping):
+        for outcome, count in outcomes.items():
+            try:
+                positive = int(count) > 0
+            except (TypeError, ValueError):
+                positive = bool(count)
+            if positive and review_required(outcome):
+                return True
+    return False
+
+
+def _records_need_review(records: Iterable[Any]) -> bool:
+    """Whether any recovery record (object or journal dict) needs review."""
+    for item in records or ():
+        if item is None:
+            continue
+        if isinstance(item, Mapping):
+            if item.get("human_review"):
+                return True
+            outcome = item.get("outcome")
+            if outcome is not None and review_required(outcome):
+                return True
+            continue
+        needs = getattr(item, "needs_review", None)
+        if callable(needs):
+            needs = needs()
+        if needs:
+            return True
+        outcome = getattr(item, "outcome", None)
+        if outcome is not None and review_required(outcome):
+            return True
+    return False
+
+
+def _reconcile_run_status(
+    canonical_status: str,
+    status_detail: str,
+    needs_review: bool,
+) -> Tuple[str, str]:
+    """Never report a review-requiring recovery run as ``completed``.
+
+    The caller's detail is preserved (with an explanatory suffix when the
+    contradiction is resolved), so an audit reader can see both the recorded
+    claim and why the canonical status was downgraded.  Clean and
+    retried-only runs keep ``completed``.
+    """
+    if canonical_status == "completed" and needs_review:
+        detail = status_detail or "recorded status was completed"
+        return (
+            "partial",
+            "%s; recovery events require human review" % detail,
+        )
+    return canonical_status, status_detail
+
+
 def audit_gaps(record: Any) -> List[str]:
     """The required audit fields ``record`` leaves empty, as short sentences.
 
@@ -499,7 +561,7 @@ def format_diagnostic(tier: Any, code: Any, message: str) -> str:
     inventing a severity for an unknown rank.
     """
     return "TIER-%s-%s: %s" % (
-        tier_name(tier), diagnostic_code(code), _one_line(message)
+        tier_name(tier), diagnostic_code(code), redact_text(_one_line(message))
     )
 
 
@@ -557,6 +619,49 @@ def _record_key_is_credential(key: Any, value: Any) -> bool:
     return False
 
 
+def _redacted_mapping_key(key: Any) -> Any:
+    """A mapping key with credential-bearing text masked (type preserved)."""
+    if isinstance(key, str):
+        return redact_text(_redact_url(key))
+    if isinstance(key, (bytes, bytearray)):
+        raw = bytes(key)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = repr(raw)
+        redacted = redact_text(_redact_url(text))
+        if redacted == text:
+            return key
+        encoded = redacted.encode("utf-8", "replace")
+        return bytearray(encoded) if isinstance(key, bytearray) else encoded
+    return key
+
+
+def _deduplicated_mapping_key(key: Any, result: Mapping[str, Any]) -> Any:
+    """Make ``key`` unique in ``result`` without dropping an earlier value."""
+    if key not in result:
+        return key
+    if isinstance(key, (bytes, bytearray)):
+        text = bytes(key).decode("utf-8", "replace")
+        is_bytes = True
+        as_bytearray = isinstance(key, bytearray)
+    else:
+        text = str(key)
+        is_bytes = False
+        as_bytearray = False
+    suffix = 2
+    while True:
+        candidate_text = "%s (%d)" % (text, suffix)
+        if is_bytes:
+            encoded = candidate_text.encode("utf-8", "replace")
+            candidate = bytearray(encoded) if as_bytearray else encoded
+        else:
+            candidate = candidate_text
+        if candidate not in result:
+            return candidate
+        suffix += 1
+
+
 def redact_value(
     value: Any, _seen: Optional[set] = None, _depth: int = 0
 ) -> Any:
@@ -581,10 +686,13 @@ def redact_value(
         try:
             result = {}
             for key, item in value.items():
+                redacted_key = _deduplicated_mapping_key(
+                    _redacted_mapping_key(key), result
+                )
                 if _record_key_is_credential(key, item):
-                    result[key] = "<redacted>"
+                    result[redacted_key] = "<redacted>"
                 else:
-                    result[key] = redact_value(item, seen, _depth + 1)
+                    result[redacted_key] = redact_value(item, seen, _depth + 1)
             return result
         finally:
             seen.discard(marker)
@@ -1423,6 +1531,16 @@ class RecoveryJournal:
         """
         self.flush_pending()
         canonical_status, status_detail = normalize_status(status)
+        summary_payload = dict(summary or {})
+        needs_review = _summary_needs_review(summary_payload)
+        if not needs_review:
+            try:
+                needs_review = _records_need_review(self.records())
+            except Exception:  # noqa: BLE001 - a corrupt journal must not abort finalize
+                needs_review = False
+        canonical_status, status_detail = _reconcile_run_status(
+            canonical_status, status_detail, needs_review
+        )
         manifest = {
             "run_id": redact_text(self.run_id),
             "status": canonical_status,
@@ -1433,7 +1551,7 @@ class RecoveryJournal:
             "finished_at": _timestamp(self.clock),
             "exit_code": exit_code,
             "metadata": self.metadata,
-            "summary": redact_value(dict(summary or {})),
+            "summary": redact_value(summary_payload),
             "events_file": str(self.events_path),
             "fallback_directory": (
                 str(self.fallback_directory) if self.fallback_directory else None
@@ -2471,6 +2589,11 @@ def render_run_markdown(
     # it cannot forge a heading or an inline link.
     safe_run_id = redact_text(_one_line(run_id))
     canonical_status, status_detail = normalize_status(status)
+    canonical_status, status_detail = _reconcile_run_status(
+        canonical_status,
+        status_detail,
+        _records_need_review(items) or _summary_needs_review(summary),
+    )
     lines = [
         "## Run %s" % _inline_code(safe_run_id),
         "",

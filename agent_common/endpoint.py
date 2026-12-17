@@ -129,7 +129,7 @@ def _usable_textual_authority(authority: str) -> bool:
     return bool(host)
 
 def _textual_endpoint_secret(text: str) -> str:
-    """The userinfo/query secret of an unparsable endpoint, or ``""``.
+    """The userinfo/query/fragment secret of an unparsable endpoint, or ``""``.
 
     Used by ``split_endpoint_credentials`` for a scheme-less form such as
     ``user:pw@host/v1`` that ``urlsplit`` reads as scheme ``user`` with no
@@ -140,7 +140,9 @@ def _textual_endpoint_secret(text: str) -> str:
     too: the previous split silently dropped it and sent an unauthenticated
     request.
     """
-    before_query = str(text or "").split("#", 1)[0]
+    raw = str(text or "")
+    fragment = raw.partition("#")[2]
+    before_query = raw.split("#", 1)[0]
     _head, _, query = before_query.partition("?")
     authority = _textual_authority(before_query)
     if "@" in authority:
@@ -155,8 +157,10 @@ def _textual_endpoint_secret(text: str) -> str:
         # A username-only userinfo is the credential (for example a gateway
         # bearer token written as ``https://TOKEN@host/v1``).
         return urllib.parse.unquote(userinfo)
-    if query:
-        for key, value in _query_pairs(query):
+    for component in (query, fragment):
+        if not component:
+            continue
+        for key, value in _query_pairs(component):
             if _secret_query_key(key):
                 return value
     return ""
@@ -197,8 +201,8 @@ def _authorization_key(key: str) -> bool:
 
 
 def _redact_free_text_credentials(text: str) -> str:
-    """Mask credential assignments in a free-text model id or message."""
-    return _redaction._redact_text_assignments(
+    """Mask credentials (assignments, URLs, CLI flags, tokens) in free text."""
+    return _redaction._redact_value_text(
         text, _credential_key, _authorization_key
     )
 
@@ -503,7 +507,8 @@ def endpoint_query_model(url: str) -> str:
     """The ``model=`` query value of an endpoint URL, or ``""``.
 
     The value is a hint for the provider model id; ``--agent-model-name`` (or
-    an explicit raw model) still wins elsewhere.
+    an explicit raw model) still wins elsewhere.  A credential embedded in the
+    value is redacted before it is returned.
 
     Example:
         ``endpoint_query_model("https://host/v1?model=qwen")`` returns
@@ -522,5 +527,8 @@ def endpoint_query_model(url: str) -> str:
     # exported the credential as the model id.
     for key, value in _query_pairs(query):
         if key == "model":
-            return str(value).strip()
+            stripped = str(value).strip()
+            return _redaction._redact_value_text(
+                stripped, _credential_key, _authorization_key
+            ).strip()
     return ""

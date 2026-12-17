@@ -1254,6 +1254,18 @@ class AgentSelection:
             An endpoint's query string is stripped from the recorded model; the record
             is not a way to recover the live URL.
         """
+        if raw_model and normalize_agent_model(str(raw_model)) == MODEL_DEFAULT:
+            raw_model = None
+        if raw_model:
+            # The record must describe a route the live builders accept: a
+            # known raw id from another family was rejected by dsh_patch_text /
+            # selection_problem but silently recorded an inconsistent pair, and
+            # an unknown raw id on a config-owned selection is not a route.
+            _reject_cross_family_raw_model(self, raw_model)
+            if self.model is None or self.is_default:
+                problem = _unknown_raw_model_problem(self, raw_model)
+                if problem:
+                    raise ConfigError(problem)
         record_model = _redacted_endpoint_text(self.model)
         # ``--agent-model-name`` is also a persisted value; a model name pasted
         # as a URL must not smuggle userinfo/query credentials into the record.
@@ -1265,13 +1277,30 @@ class AgentSelection:
             else None
         )
         model_name_value = record_model_name if self.is_endpoint else None
+        raw_endpoint = bool(raw_model) and agent_model_is_endpoint(str(raw_model))
+        if (
+            raw_model
+            and not raw_endpoint
+            and (self.model is None or self.is_default)
+        ):
+            # A config-owned selection with a known raw model names that
+            # model's provider route; record the same effective selection the
+            # patch/env builders resolve instead of leaving the sentinel.
+            effective = _effective_selection(self, raw_model)
+            if effective.model is not self.model:
+                record_model = _redacted_endpoint_text(effective.model)
+                record_model_name = _redacted_endpoint_text(effective.model_name)
+                record_id = _redacted_endpoint_text(
+                    effective.effective_model_id()
+                )
+                endpoint_value = None
+                model_name_value = None
         # A raw endpoint URL on a *named* selection is the endpoint route (the
         # patch/env builders resolve it that way), so the record must not claim
         # a named GPT model with an endpoint id and no endpoint.  The
         # sentinel/legacy shape keeps its historical raw-URL id.
         if (
-            raw_model
-            and agent_model_is_endpoint(str(raw_model))
+            raw_endpoint
             and self.model is not None
             and not self.is_default
             and not self.is_endpoint
@@ -1297,6 +1326,23 @@ class AgentSelection:
             model_name_value = (
                 record_model_name if effective.is_endpoint else None
             )
+        elif raw_endpoint and (self.model is None or self.is_default):
+            # The live patch routes a sentinel/None raw endpoint to the
+            # endpoint provider; populate the endpoint and effective model name
+            # while preserving the historical raw-URL id shape.
+            redacted_endpoint = _redacted_endpoint_text(str(raw_model))
+            endpoint_value = (
+                str(redacted_endpoint)
+                if redacted_endpoint is not None
+                else None
+            )
+            if record_model_name is not None:
+                model_name_value = record_model_name
+            else:
+                query_model = endpoint_query_model(str(raw_model))
+                model_name_value = (
+                    _redacted_endpoint_text(query_model) or "default"
+                )
         # Report the credential the live request will actually use: an
         # explicit key, the endpoint's key environment (default or the
         # caller-named one), or a URL userinfo/query secret.  Checking only
@@ -1950,6 +1996,35 @@ def _reject_cross_family_raw_model(
         )
 
 
+def _unknown_raw_model_problem(
+    selection: AgentSelection, raw_model: Optional[str]
+) -> str:
+    """The diagnostic for an unknown raw model on a config-owned selection.
+
+    A named selection accepts an unknown raw id as a same-provider override;
+    the config-owned shape has no provider family to inherit, except the
+    Codex route which deliberately forwards the operator's provider id.
+    """
+    if not raw_model:
+        return ""
+    text = str(raw_model)
+    if agent_model_is_endpoint(text):
+        return ""
+    normalized = normalize_agent_model(text)
+    if normalized == MODEL_DEFAULT or normalized in AGENT_MODELS:
+        return ""
+    if _canonical_harness(selection.harness) == AGENT_HARNESS_GPT_CODEX:
+        return ""
+    return (
+        "unknown model %r; use one of %s, or an http(s) "
+        "chat-completions endpoint URL"
+        % (
+            _redacted_endpoint_text(text),
+            ", ".join(AGENT_MODEL_CHOICES),
+        )
+    )
+
+
 def _effective_selection(
     selection: AgentSelection, raw_model: Optional[str]
 ) -> AgentSelection:
@@ -1962,6 +2037,9 @@ def _effective_selection(
     for a shape the patch configures.
     """
     if not raw_model:
+        return selection
+    if normalize_agent_model(str(raw_model)) == MODEL_DEFAULT:
+        # The sentinel is not a provider model override.
         return selection
     text = str(raw_model)
     if agent_model_is_endpoint(text):
@@ -2272,29 +2350,10 @@ def selection_problem(
         pair_problem = _pair_problem(selection.harness, raw_model)
         if pair_problem:
             return pair_problem
-    if effective.model is None:
+    if effective.model is None or effective.is_default:
         if not raw_model:
             return ""
-        normalized = normalize_agent_model(str(raw_model))
-        if (
-            not agent_model_is_endpoint(str(raw_model))
-            and normalized != MODEL_DEFAULT
-            and normalized not in AGENT_MODELS
-        ):
-            # A config-owned Codex selection deliberately forwards an unknown
-            # raw provider id (codex_provider_args emits it); reject unknown
-            # ids elsewhere, where the harness profile owns the model choice.
-            if _canonical_harness(selection.harness) == AGENT_HARNESS_GPT_CODEX:
-                return ""
-            return (
-                "unknown model %r; use one of %s, or an http(s) "
-                "chat-completions endpoint URL"
-                % (
-                    _redacted_endpoint_text(str(raw_model)),
-                    ", ".join(AGENT_MODEL_CHOICES),
-                )
-            )
-        return ""
+        return _unknown_raw_model_problem(selection, raw_model)
     try:
         settings = _provider_family_settings(effective)
     except ConfigError as exc:
@@ -2525,9 +2584,16 @@ def dsh_patch_text(
         ``selection.is_default`` with no raw model returns ``""`` (no patch); do
         not write an empty patch file.
     """
+    if raw_model and normalize_agent_model(str(raw_model)) == MODEL_DEFAULT:
+        # ``--model default`` is the sentinel, not a provider model id.
+        raw_model = None
     if (selection.model is None or selection.is_default) and not raw_model:
         # The CLI owns the model; the harness profile's own entry selects it.
         return ""
+    if (selection.model is None or selection.is_default) and raw_model:
+        problem = _unknown_raw_model_problem(selection, raw_model)
+        if problem:
+            raise ConfigError(problem)
     # Validate the effective harness/model pair for both a named selection and
     # a raw override.  Legacy/sentinel raw overrides used to bypass this check
     # and emitted a provider patch for a model their harness cannot drive.
@@ -2850,10 +2916,15 @@ def dsh_patch_text(
     model = _redacted_endpoint_text(
         raw_model or selection.effective_model_id() or selection.model or ""
     )
+    family_provider = {
+        "gpt": "openai",
+        "claude": "anthropic",
+        "deepseek": "deepseek-official",
+    }.get(family, "deepseek-official")
     provider = (
         provider_override
         or info.get("dsh_provider")
-        or ("openai" if family == "gpt" else "deepseek-official")
+        or family_provider
     )
     # GPT and Claude keep the model's own default unless the operator named a
     # level; naming it here is the one way the shared override reaches them.
@@ -2886,6 +2957,8 @@ def codex_provider_args(
         A custom endpoint raises ``ConfigError``; Codex cannot speak the
         chat-completions URL directly.
     """
+    if raw_model and normalize_agent_model(str(raw_model)) == MODEL_DEFAULT:
+        raw_model = None
     if raw_model and agent_model_is_endpoint(str(raw_model)):
         # A raw http(s) ``--model`` is an endpoint, never a provider model id,
         # even when the selection names another model.  Emitting the URL as
@@ -3064,6 +3137,8 @@ def claude_model_arg(
         error.  A raw http(s) endpoint URL raises ``ConfigError``: a URL is not
         a Claude model id.
     """
+    if raw_model and normalize_agent_model(str(raw_model)) == MODEL_DEFAULT:
+        raw_model = None
     if raw_model and agent_model_is_endpoint(str(raw_model)):
         raise ConfigError(
             "a custom --agent-model endpoint cannot run on claude-code; use dsh"
@@ -3125,6 +3200,8 @@ def claude_environment(
         every family.  A raw http(s) ``--model`` raises ``ConfigError`` because
         it is an endpoint, not a Claude model id.
     """
+    if raw_model and normalize_agent_model(str(raw_model)) == MODEL_DEFAULT:
+        raw_model = None
     if raw_model and agent_model_is_endpoint(str(raw_model)):
         raise ConfigError(
             "a custom --agent-model endpoint cannot run on claude-code; use dsh"
