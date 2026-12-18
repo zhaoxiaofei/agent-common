@@ -1,18 +1,20 @@
 """Keep pytest collection out of the RUN directories.
 
-The maintained suite is the top-level ``test_*.py`` set (the README runs it with
-``python3 -m unittest discover``, and it is also pytest-compatible).  Every
-``debug_runs/<run>/`` tree carries COPIES of those files -- ``target_delta/``,
-``repair/scratch/``, per-attempt directories -- and pytest walks them like any
-other directory: ``pytest --collect-only .`` collected 438 items from
-``debug_runs/`` beside the 44 maintained ones, 28 of which could not even be
-imported from that copy's location.  The same pollution reddened a gate in the
-sibling ``paper-refine`` repository (its F34), where the per-suite TMPDIR trees
-held runtime-bundle copies of the submodule's ``test_*.py``.
+The maintained suite is the ``tests/test_*.py`` set (README.md documents it and
+``make check`` discovers it with ``python3 -m unittest discover -s tests -t .``;
+it is also pytest-compatible).  Every ``debug_runs/<run>/`` tree carries COPIES
+of those files -- ``target_delta/``, ``repair/scratch/``, per-attempt
+directories -- and pytest walks them like any other directory: running pytest
+from the repo root collected hundreds of items from ``debug_runs/`` copies, many
+of which could not even be imported from that copy's location.  The same
+pollution reddened a gate in the sibling ``paper-refine`` repository (its F34),
+where per-suite TMPDIR trees held runtime-bundle copies of the submodule's
+``test_*.py``.  ``check_test_growth.py`` likewise rejects test modules outside
+``tests/``.
 
-No run directory is ever a suite, so none is collected here.  The list is by
-NAME, not "every subdirectory", because the top level also holds the
-``agent_common`` package (and might later hold a real ``tests/``).
+No run/scratch directory is ever a suite, so none is collected here.  The list
+is by NAME, not "every subdirectory", because the top level also holds the
+``agent_common`` package and the real ``tests/`` package.
 """
 from pathlib import Path
 

@@ -301,7 +301,7 @@ def _summary_needs_review(summary: Optional[Mapping[str, Any]]) -> bool:
         for outcome, count in outcomes.items():
             try:
                 positive = int(count) > 0
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 positive = bool(count)
             if positive and review_required(outcome):
                 return True
@@ -634,7 +634,9 @@ def _redacted_mapping_key(key: Any) -> Any:
             return key
         encoded = redacted.encode("utf-8", "replace")
         return bytearray(encoded) if isinstance(key, bytearray) else encoded
-    return key
+    text = str(key)
+    redacted = redact_text(_redact_url(text))
+    return redacted if redacted != text else key
 
 
 def _deduplicated_mapping_key(key: Any, result: Mapping[str, Any]) -> Any:
@@ -730,6 +732,19 @@ def redact_value(
         # ``_json_safe`` stringifies a Path later; redact the string form here
         # so a credential-looking path value cannot bypass the scanner.
         return redact_text(_redact_url(str(value)))
+    # ``_json_safe`` will render an unknown object with repr() (or str() for
+    # some shapes); scan both forms here so an exception/custom object carrying
+    # a credential cannot reach the journal verbatim.  Harmless objects keep
+    # their original type.
+    rendered_repr = _one_line(repr(value))
+    redacted_repr = redact_text(_redact_url(rendered_repr))
+    if redacted_repr != rendered_repr:
+        return redacted_repr
+    rendered_str = str(value)
+    if rendered_str != rendered_repr:
+        redacted_str = redact_text(_redact_url(rendered_str))
+        if redacted_str != rendered_str:
+            return redacted_str
     return value
 
 
@@ -1159,8 +1174,10 @@ def _json_safe(value: Any, _seen: Optional[set] = None, _depth: int = 0) -> Any:
     """
     if _depth > _MAX_REDACT_DEPTH:
         return "<truncated>"
-    if value is None or isinstance(value, (str, int, bool)):
+    if value is None or isinstance(value, (int, bool)):
         return value
+    if isinstance(value, str):
+        return redact_text(_redact_url(value))
     if isinstance(value, float):
         # The journal is JSONL; bare NaN/Infinity is not valid JSON even
         # though Python's own loader accepts it.  Keep the value visible as
@@ -1174,7 +1191,9 @@ def _json_safe(value: Any, _seen: Optional[set] = None, _depth: int = 0) -> Any:
         seen.add(marker)
         try:
             return {
-                str(key): _json_safe(item, seen, _depth + 1)
+                redact_text(_redact_url(str(key))): _json_safe(
+                    item, seen, _depth + 1
+                )
                 for key, item in value.items()
             }
         finally:
@@ -1189,8 +1208,8 @@ def _json_safe(value: Any, _seen: Optional[set] = None, _depth: int = 0) -> Any:
         finally:
             seen.discard(marker)
     if isinstance(value, Path):
-        return str(value)
-    return _one_line(repr(value))
+        return redact_text(_redact_url(str(value)))
+    return redact_text(_redact_url(_one_line(repr(value))))
 
 
 class RecoveryJournal:
@@ -1221,6 +1240,9 @@ class RecoveryJournal:
     ) -> None:
         self.directory = Path(directory)
         self.run_id = _single_path_component(run_id, "run_id")
+        # Persisted manifests/filenames must stay credential-free even when a
+        # caller puts a credential-shaped string into the run id.
+        self._safe_run_id = redact_text(_one_line(self.run_id)) or "run"
         self.filename = _single_path_component(filename, "filename")
         self.fallback_directory = (
             Path(fallback_directory) if fallback_directory is not None else None
@@ -1239,6 +1261,15 @@ class RecoveryJournal:
         self.pending: List[Dict[str, Any]] = []
         self._warned = False
 
+    def _fallback_events_path(self) -> Path:
+        """The per-run fallback journal, scoped so runs cannot mix records."""
+        return self.fallback_directory / ("%s-%s" % (
+            self._safe_run_id, self.filename
+        ))
+
+    def _fallback_manifest_path(self) -> Path:
+        return self.fallback_directory / ("%s-run.json" % self._safe_run_id)
+
     def start(self, metadata: Optional[Mapping[str, Any]] = None) -> bool:
         """Create the journal directory and write the in-progress manifest.
 
@@ -1253,14 +1284,16 @@ class RecoveryJournal:
         started_at = _timestamp(self.clock)
         self._started_at = started_at
         manifest = {
-            "run_id": self.run_id,
+            "run_id": self._safe_run_id,
             "status": "in_progress",
             "started_at": started_at,
             "finished_at": None,
             "metadata": self.metadata,
-            "events_file": str(self.events_path),
+            "events_file": redact_text(str(self.events_path)),
             "fallback_directory": (
-                str(self.fallback_directory) if self.fallback_directory else None
+                redact_text(str(self.fallback_directory))
+                if self.fallback_directory
+                else None
             ),
         }
         try:
@@ -1275,7 +1308,9 @@ class RecoveryJournal:
                 previous = None
             if isinstance(previous, dict) and previous.get("status") == "in_progress":
                 superseded = {
-                    "run_id": previous.get("run_id") or self.run_id,
+                    "run_id": redact_text(
+                        str(previous.get("run_id") or self._safe_run_id)
+                    ),
                     "status": "interrupted",
                     "status_detail": "interrupted (superseded by a new start)",
                     "started_at": previous.get("started_at"),
@@ -1318,7 +1353,7 @@ class RecoveryJournal:
         known = set()
         paths = [self.events_path]
         if self.fallback_directory is not None:
-            paths.append(self.fallback_directory / self.filename)
+            paths.append(self._fallback_events_path())
         for path in paths:
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
@@ -1430,7 +1465,7 @@ class RecoveryJournal:
             return False
         try:
             self.fallback_directory.mkdir(parents=True, exist_ok=True)
-            self._append_line(self.fallback_directory / self.filename, payload)
+            self._append_line(self._fallback_events_path(), payload)
             return True
         except (OSError, TypeError, ValueError, RecursionError) as exc:
             self._record_audit_error("JOURNAL_FALLBACK_FAILED", exc)
@@ -1442,7 +1477,7 @@ class RecoveryJournal:
         try:
             self.fallback_directory.mkdir(parents=True, exist_ok=True)
             _atomic_write_text(
-                self.fallback_directory / ("%s-run.json" % self.run_id),
+                self._fallback_manifest_path(),
                 json.dumps(
                     _json_safe(dict(manifest)),
                     indent=2,
@@ -1461,9 +1496,9 @@ class RecoveryJournal:
                         "code": code,
                         "message": redact_text(str(exc)),
                         "timestamp": _timestamp(self.clock),
-                        "primary": str(self.events_path),
+                        "primary": redact_text(str(self.events_path)),
                         "fallback": (
-                            str(self.fallback_directory / self.filename)
+                            redact_text(str(self._fallback_events_path()))
                             if self.fallback_directory
                             else None
                         ),
@@ -1535,14 +1570,16 @@ class RecoveryJournal:
         needs_review = _summary_needs_review(summary_payload)
         if not needs_review:
             try:
-                needs_review = _records_need_review(self.records())
+                needs_review = _records_need_review(
+                    list(self.records()) + list(self.pending)
+                )
             except Exception:  # noqa: BLE001 - a corrupt journal must not abort finalize
                 needs_review = False
         canonical_status, status_detail = _reconcile_run_status(
             canonical_status, status_detail, needs_review
         )
         manifest = {
-            "run_id": redact_text(self.run_id),
+            "run_id": self._safe_run_id,
             "status": canonical_status,
             "status_detail": redact_text(status_detail),
             "started_at": self._started_at
@@ -1552,9 +1589,11 @@ class RecoveryJournal:
             "exit_code": exit_code,
             "metadata": self.metadata,
             "summary": redact_value(summary_payload),
-            "events_file": str(self.events_path),
+            "events_file": redact_text(str(self.events_path)),
             "fallback_directory": (
-                str(self.fallback_directory) if self.fallback_directory else None
+                redact_text(str(self.fallback_directory))
+                if self.fallback_directory
+                else None
             ),
             "pending_events": len(self.pending),
         }
@@ -1562,7 +1601,7 @@ class RecoveryJournal:
             for path in (
                 self.run_path,
                 (
-                    self.fallback_directory / ("%s-run.json" % self.run_id)
+                    self._fallback_manifest_path()
                     if self.fallback_directory is not None
                     else None
                 ),
@@ -1606,7 +1645,7 @@ class RecoveryJournal:
         seen: Dict[Any, Dict[str, Any]] = {}
         paths = [self.events_path]
         if self.fallback_directory is not None:
-            paths.append(self.fallback_directory / self.filename)
+            paths.append(self._fallback_events_path())
         for path in paths:
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
@@ -1717,12 +1756,29 @@ class MarkdownReport:
         writers; :meth:`upsert_section` surfaces the error through
         :class:`ReportWriteError` rather than discarding history.
         """
+        primary_error: Optional[OSError] = None
         try:
             return self.path.read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
-            return ""
+            pass
         except OSError as exc:
-            raise ReportWriteError("cannot read recovery report %s: %s" % (self.path, exc)) from exc
+            primary_error = exc
+        if self.fallback_path is not None:
+            try:
+                return self.fallback_path.read_text(
+                    encoding="utf-8", errors="replace"
+                )
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise ReportWriteError(
+                    "cannot read recovery report %s: %s" % (self.fallback_path, exc)
+                ) from exc
+        if primary_error is not None:
+            raise ReportWriteError(
+                "cannot read recovery report %s: %s" % (self.path, primary_error)
+            ) from primary_error
+        return ""
 
     def upsert_section(self, run_id: str, body: str) -> Path:
         """Insert or replace one run's delimited section and write the report.
@@ -1824,7 +1880,7 @@ class MarkdownReport:
                 )
             _atomic_write_text(self.path, text)
             return self.path
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             if self.fallback_path is None:
                 raise ReportWriteError(
                     "cannot write recovery report %s: %s" % (self.path, exc)
@@ -1840,7 +1896,7 @@ class MarkdownReport:
                     )
                 _atomic_write_text(self.fallback_path, text)
                 return self.fallback_path
-            except OSError as fallback_exc:
+            except (OSError, UnicodeError) as fallback_exc:
                 raise ReportWriteError(
                     "cannot write recovery report %s (%s) nor fallback %s (%s)"
                     % (self.path, exc, self.fallback_path, fallback_exc)
@@ -2379,13 +2435,24 @@ class RecoveryController:
             except ThresholdExceeded:
                 raise
             except Exception as fallback_exc:  # noqa: BLE001
+                original_failure = redact_text(
+                    "%s: %s" % (type(exc).__name__, str(exc))
+                )
+                fallback_failure = redact_text(
+                    "%s: %s" % (type(fallback_exc).__name__, str(fallback_exc))
+                )
                 self.emit(
                     Diagnostic(
                         tier,
                         "RECOVERY_FALLBACK_FAILED",
                         operation,
-                        "The fallback for %s failed: %s"
-                        % (code, redact_text(str(fallback_exc))),
+                        "The fallback for %s failed: %s; original failure: %s"
+                        % (code, fallback_failure, original_failure),
+                        context={
+                            "original_code": code,
+                            "original_failure": original_failure,
+                            "fallback_failure": fallback_failure,
+                        },
                     ),
                     recovery_action=recovery_action,
                     outcome="failed",
@@ -2397,7 +2464,8 @@ class RecoveryController:
                     human_review=True,
                     output_effects="neither the requested work nor its fallback "
                     "completed; the output is incomplete",
-                    failure=redact_text(str(fallback_exc)),
+                    failure="%s failed: %s; fallback failed: %s"
+                    % (code, original_failure, fallback_failure),
                 )
                 return RecoveryResult(
                     False, None, True, fallback_exc, 1, self.records[-1]

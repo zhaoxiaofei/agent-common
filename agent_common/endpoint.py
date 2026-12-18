@@ -109,7 +109,11 @@ def _carries_unparsed_credential(text: str) -> bool:
         if not candidate:
             continue
         for key, value in _query_pairs(candidate):
-            if _credential_key(key):
+            decoded_key = _redaction._decode_repeated(key)
+            decoded_value = _redaction._decode_repeated(value)
+            if decoded_key is None or decoded_value is None:
+                return True
+            if _credential_key(key) or _credential_key(decoded_key):
                 return True
             if value and _redaction._redact_value_text(
                 value, _credential_key, _authorization_key
@@ -161,8 +165,12 @@ def _textual_endpoint_secret(text: str) -> str:
         if not component:
             continue
         for key, value in _query_pairs(component):
-            if _secret_query_key(key):
-                return value
+            decoded_key = _redaction._decode_repeated(key)
+            decoded_value = _redaction._decode_repeated(value)
+            if decoded_key is None or decoded_value is None:
+                return decoded_value or decoded_key or value
+            if _secret_query_key(key) or _secret_query_key(decoded_key):
+                return decoded_value or value
     return ""
 
 def _embedded_value_secret(value: str) -> str:
@@ -170,6 +178,9 @@ def _embedded_value_secret(value: str) -> str:
     text = str(value or "")
     if not text:
         return ""
+    decoded = _redaction._decode_repeated(text)
+    if decoded is not None:
+        text = decoded
     redacted, secrets = _redaction._replace_assignments(
         text, _credential_key, _authorization_key, collect=True
     )
@@ -280,11 +291,21 @@ def split_endpoint_credentials(url: str) -> Tuple[str, str]:
         secret = urllib.parse.unquote(secret)
         netloc = host
     kept: list[Tuple[str, str]] = []
+    query = parsed.query
     if parsed.query:
+        query_changed = False
         for key, value in _query_pairs(parsed.query):
-            if _secret_query_key(key):
+            decoded_key = _redaction._decode_repeated(key)
+            decoded_value = _redaction._decode_repeated(value)
+            if decoded_key is None or decoded_value is None:
                 if not secret:
-                    secret = value
+                    secret = _embedded_value_secret(value) or value
+                query_changed = True
+                continue
+            if _secret_query_key(key) or _secret_query_key(decoded_key):
+                if not secret:
+                    secret = decoded_value or value
+                query_changed = True
                 continue
             # A credential embedded in an ordinary parameter's value is
             # scrubbed before the URL is persisted/forwarded, and its secret is
@@ -292,10 +313,13 @@ def split_endpoint_credentials(url: str) -> Tuple[str, str]:
             scrubbed = _redaction._redact_value_text(
                 value, _credential_key, _authorization_key
             )
-            if not secret and scrubbed != value:
-                secret = _embedded_value_secret(value)
-            kept.append((key, scrubbed))
-    query = urllib.parse.urlencode(kept) if kept else ""
+            if scrubbed != value:
+                query_changed = True
+                if not secret:
+                    secret = _embedded_value_secret(value)
+            kept.append((key, scrubbed if scrubbed != value else value))
+        if query_changed:
+            query = urllib.parse.urlencode(kept) if kept else ""
     fragment = parsed.fragment
     if fragment:
         # A fragment is never sent to the server, so a credential there cannot
@@ -305,9 +329,14 @@ def split_endpoint_credentials(url: str) -> Tuple[str, str]:
         kept_fragment = []
         changed = False
         for key, value in fragment_pairs:
-            if _credential_key(key):
+            decoded_key = _redaction._decode_repeated(key)
+            decoded_value = _redaction._decode_repeated(value)
+            if decoded_key is None or decoded_value is None:
+                changed = True
+                continue
+            if _credential_key(key) or _credential_key(decoded_key):
                 if not secret:
-                    secret = value
+                    secret = decoded_value or value
                 changed = True
                 continue
             scrubbed = _redaction._redact_value_text(
@@ -317,7 +346,7 @@ def split_endpoint_credentials(url: str) -> Tuple[str, str]:
                 changed = True
                 if not secret:
                     secret = _embedded_value_secret(value)
-            kept_fragment.append((key, scrubbed))
+            kept_fragment.append((key, scrubbed if scrubbed != value else value))
         if changed:
             fragment = urllib.parse.urlencode(kept_fragment) if kept_fragment else ""
     path, path_secrets = _redaction._redact_path_and_extract(
@@ -366,15 +395,23 @@ def endpoint_credentials(url: str) -> str:
     if not parsed.netloc and _textual_userinfo_is_credential(str(url or "")):
         return "userinfo"
     for key, value in _query_pairs(parsed.query):
-        if _credential_key(key):
-            return "query parameter %r" % key
+        decoded_key = _redaction._decode_repeated(key)
+        decoded_value = _redaction._decode_repeated(value)
+        if decoded_key is None or decoded_value is None:
+            return "query parameter %r carries an unreadable credential" % key
+        if _credential_key(key) or _credential_key(decoded_key):
+            return "query parameter %r" % (decoded_key or key)
         if value and _redaction._redact_value_text(
             value, _credential_key, _authorization_key
         ) != value:
             return "query parameter %r carries an embedded credential" % key
     for key, value in _query_pairs(parsed.fragment):
-        if _credential_key(key):
-            return "fragment parameter %r" % key
+        decoded_key = _redaction._decode_repeated(key)
+        decoded_value = _redaction._decode_repeated(value)
+        if decoded_key is None or decoded_value is None:
+            return "fragment parameter %r carries an unreadable credential" % key
+        if _credential_key(key) or _credential_key(decoded_key):
+            return "fragment parameter %r" % (decoded_key or key)
         if value and _redaction._redact_value_text(
             value, _credential_key, _authorization_key
         ) != value:
@@ -500,6 +537,9 @@ def endpoint_base(url: str) -> str:
     path = _redaction._redact_path_credentials(
         path, _credential_key, _authorization_key
     )
+    # A credential-only path leaves the root "/" behind; a base ending in "/"
+    # makes DSH request "//chat/completions", so strip it after redaction too.
+    path = path.rstrip("/")
     netloc = parsed.netloc.rsplit("@", 1)[-1]
     return urllib.parse.urlunsplit((parsed.scheme, netloc, path, "", ""))
 

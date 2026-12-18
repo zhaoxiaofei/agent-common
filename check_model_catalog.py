@@ -100,7 +100,14 @@ def _redacted_url(value: object) -> object:
         for key, item in urllib.parse.parse_qsl(
             query.replace(";", "&"), keep_blank_values=True
         ):
-            if _credential_key(key):
+            decoded_key = _redaction._decode_repeated(key)
+            decoded_value = _redaction._decode_repeated(item)
+            if (
+                decoded_key is None
+                or decoded_value is None
+                or _credential_key(key)
+                or _credential_key(decoded_key)
+            ):
                 continue
             kept.append(
                 (
@@ -315,6 +322,11 @@ def main() -> int:
             )
         elif level is not None:
             problems.extend(_level_evidence_problems(model_id, entry))
+        elif model_id not in MODEL_DEFAULT_IDS:
+            problems.append(
+                "%s: missing default_reasoning_level; a served model must "
+                "declare its default reasoning level" % model_id
+            )
         if model_id in MODEL_DEFAULT_IDS and level is not None:
             problems.append(
                 "%s: GPT and Claude keep the model's own default, so the entry "
@@ -363,6 +375,19 @@ def main() -> int:
                 "the shared runtime does not accept this catalog: %s: %s"
                 % (type(exc).__name__, exc)
             )
+    try:
+        from agent_common import redaction as _redaction_check
+
+        if _redaction_check.VOCABULARY_PROBLEM:
+            problems.append(
+                "credential vocabulary problem: %s"
+                % _redaction_check.VOCABULARY_PROBLEM
+            )
+    except Exception as exc:  # noqa: BLE001 - a checker reports, never crashes
+        problems.append(
+            "cannot check credential vocabulary: %s: %s"
+            % (type(exc).__name__, exc)
+        )
     if problems:
         for problem in problems:
             print("FAIL %s" % problem)

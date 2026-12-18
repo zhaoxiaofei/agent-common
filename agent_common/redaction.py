@@ -271,7 +271,9 @@ def query_carries_credential(
     """Whether any parameter of ``query`` carries a credential.
 
     The retry proxy uses this to refuse forwarding a credential-bearing query
-    while the prep proxy strips it.
+    while the prep proxy strips it.  A credential embedded in a non-secret
+    parameter value (``x=api_key=SECRET``) or hidden behind repeated
+    percent-encoding is detected too, matching the endpoint and proxy guards.
 
     Example:
         ``query_carries_credential("a=1&api_key=SECRET")`` is ``True``.
@@ -282,9 +284,17 @@ def query_carries_credential(
         the query encoding is valid; a caller that needs strict encoding must
         validate the query separately.
     """
+    def _key_predicate_for_query(name: Any) -> bool:
+        return credential_key(name, names=names, suffixes=suffixes)
+
     return any(
-        credential_key(key, names=names, suffixes=suffixes)
-        for key, _value in query_pairs(query)
+        _query_pair_carries_credential(
+            key,
+            value,
+            _key_predicate_for_query,
+            _authorization_key,
+        )
+        for key, value in query_pairs(query)
     )
 
 
@@ -571,15 +581,46 @@ def _is_credential_userinfo(text: str) -> bool:
     return False
 
 
+def _query_pair_carries_credential(
+    key: Any,
+    value: Any,
+    key_predicate=None,
+    auth_predicate=None,
+) -> bool:
+    """Whether one query pair names or embeds a credential.
+
+    ``query_pairs`` decodes one percent layer; a credential encoded a second
+    time (``a%2526api_key%253DSECRET``) still decodes to an assignment here.
+    An unreadable layer is treated as credential-bearing (fail closed).
+    """
+    key_pred = _key_predicate(key_predicate)
+    auth_pred = _auth_predicate(auth_predicate)
+    decoded_key = _decode_repeated(str(key or ""))
+    decoded_value = _decode_repeated(str(value or ""))
+    if decoded_key is None or decoded_value is None:
+        return True
+    if key_pred(key) or key_pred(decoded_key):
+        return True
+    if decoded_value and _redact_value_text(
+        decoded_value, key_pred, auth_pred
+    ) != decoded_value:
+        return True
+    return False
+
+
 def _credential_query_or_fragment(text: str, key_predicate=None) -> bool:
     key_pred = _key_predicate(key_predicate)
     query = str(text or "").partition("?")[2].partition("#")[0]
     fragment = str(text or "").partition("#")[2]
-    return any(
-        "=" in component
-        and any(key_pred(key) for key, _value in query_pairs(component))
-        for component in (query, fragment)
-    )
+    for component in (query, fragment):
+        if not component:
+            continue
+        for key, value in query_pairs(component):
+            if _query_pair_carries_credential(
+                key, value, key_pred, _authorization_key
+            ):
+                return True
+    return False
 
 
 def _looks_like_url(text: str, key_predicate=None) -> bool:
@@ -679,6 +720,17 @@ def _redact_value_text(
     text = str(value)
     if _depth > 4:
         return text
+    # A value decoded once by query_pairs may still hide a credential behind
+    # another percent-encoding layer (``a%26api_key%3DSECRET``).  Decode to a
+    # bounded fixed point for scanning; only return the decoded form when a
+    # credential was actually masked, so ordinary encoded text is preserved.
+    decoded = _decode_repeated(text)
+    if decoded is not None and decoded != text:
+        redacted_decoded = _redact_value_text(
+            decoded, key_predicate, auth_predicate, _depth=_depth + 1
+        )
+        if redacted_decoded != decoded:
+            return redacted_decoded
     redacted = _URL_RE.sub(
         lambda match: _redact_url_text(
             match.group(0), key_predicate, auth_predicate, _depth=_depth + 1
@@ -716,7 +768,14 @@ def _redact_query_component(
     rendered = []
     changed = False
     for key, value in pairs:
-        if key_pred(key):
+        decoded_key = _decode_repeated(key)
+        decoded_value = _decode_repeated(value)
+        if (
+            decoded_key is None
+            or decoded_value is None
+            or key_pred(key)
+            or key_pred(decoded_key)
+        ):
             rendered.append((key, "<redacted>"))
             changed = True
         else:
@@ -744,6 +803,15 @@ def _redact_textual_url_base(
         return base
     scheme = match.group("scheme")
     slashes = match.group("slashes") or ""
+    if (
+        scheme is not None
+        and not slashes
+        and scheme.lower() in _OPAQUE_URI_SCHEMES
+    ):
+        # An opaque URI (``mailto:alice@example.com``, ``urn:...``) has no
+        # authority; the text before ``@`` is the address, not userinfo.  The
+        # caller still redacts its query/fragment, which may carry a credential.
+        return base
     if scheme is not None and not slashes:
         # A bare-userinfo form (``user:pw@host/v1``) is not a scheme-prefixed
         # URL: keep the whole authority together so the password (including

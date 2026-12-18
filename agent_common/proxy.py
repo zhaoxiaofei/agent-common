@@ -232,67 +232,66 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
         try:
             response = _PREP_OPENER.open(request, timeout=600.0)
         except urllib.error.HTTPError as exc:
-            if 300 <= exc.code < 400:
-                # urllib's default redirect handler would resend the request,
-                # including the Authorization header, to the Location host and
-                # a 302 would even turn the POST into a GET.  Refuse instead.
-                raw = json.dumps(
-                    {
-                        "error": {
-                            "message": "custom endpoint proxy refused a redirect "
-                            "(HTTP %d); credentials are not forwarded to another "
-                            "host" % exc.code
-                        }
-                    }
-                ).encode()
-                self.send_response(502)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                with contextlib.suppress(OSError):
-                    self.wfile.write(raw)
-                with contextlib.suppress(OSError):
-                    exc.close()
-                return
             try:
-                raw = exc.read()
-            except (OSError, http.client.HTTPException) as read_error:
-                # A truncated upstream error body makes ``read()`` raise
-                # IncompleteRead.  Without this guard it escaped the handler,
-                # closed the client connection and hid the upstream status.
-                raw = json.dumps(
-                    {
-                        "error": {
-                            "message": "custom endpoint proxy could not read "
-                            "the upstream error body: %s" % read_error
+                if 300 <= exc.code < 400:
+                    # urllib's default redirect handler would resend the request,
+                    # including the Authorization header, to the Location host and
+                    # a 302 would even turn the POST into a GET.  Refuse instead.
+                    raw = json.dumps(
+                        {
+                            "error": {
+                                "message": "custom endpoint proxy refused a redirect "
+                                "(HTTP %d); credentials are not forwarded to another "
+                                "host" % exc.code
+                            }
                         }
-                    }
-                ).encode()
-                self.send_response(502)
-                self.send_header("Content-Type", "application/json")
+                    ).encode()
+                    self.send_response(502)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    with contextlib.suppress(OSError):
+                        self.wfile.write(raw)
+                    return
+                try:
+                    raw = exc.read()
+                except (OSError, http.client.HTTPException) as read_error:
+                    # A truncated upstream error body makes ``read()`` raise
+                    # IncompleteRead.  Without this guard it escaped the handler,
+                    # closed the client connection and hid the upstream status.
+                    raw = json.dumps(
+                        {
+                            "error": {
+                                "message": "custom endpoint proxy could not read "
+                                "the upstream error body: %s" % read_error
+                            }
+                        }
+                    ).encode()
+                    self.send_response(502)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    with contextlib.suppress(OSError):
+                        self.wfile.write(raw)
+                    return
+                self.send_response(exc.code)
+                forwarded_headers = _forwardable_response_headers(
+                    exc.headers.items() if exc.headers else ()
+                )
+                for key, value in forwarded_headers:
+                    self.send_header(key, value)
+                if not any(
+                    key.lower() == "content-type"
+                    for key, _value in forwarded_headers
+                ):
+                    self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 with contextlib.suppress(OSError):
                     self.wfile.write(raw)
+            finally:
                 with contextlib.suppress(OSError):
                     exc.close()
-                return
-            self.send_response(exc.code)
-            forwarded_headers = _forwardable_response_headers(
-                exc.headers.items() if exc.headers else ()
-            )
-            for key, value in forwarded_headers:
-                self.send_header(key, value)
-            if not any(
-                key.lower() == "content-type" for key, _value in forwarded_headers
-            ):
-                self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            with contextlib.suppress(OSError):
-                self.wfile.write(raw)
-            with contextlib.suppress(OSError):
-                exc.close()
             return
         except ValueError as exc:
             # ``http.client`` encodes the request line as ASCII, so a non-ASCII
@@ -314,25 +313,25 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
             with contextlib.suppress(OSError):
                 self.wfile.write(raw)
             return
-        response_header_items = list(response.headers.items())
-        declared_length = next(
-            (
-                value
-                for name, value in response_header_items
-                if name.lower() == "content-length"
-            ),
-            None,
-        )
-        self.send_response(getattr(response, "status", 200))
-        for key, value in _forwardable_response_headers(response_header_items):
-            self.send_header(key, value)
-        if declared_length is not None:
-            # ``_forwardable_response_headers`` drops the framing header; re-emit
-            # the upstream value so a truncated success body raises
-            # IncompleteRead on the client instead of looking like a short 200.
-            self.send_header("Content-Length", declared_length)
-        self.end_headers()
         try:
+            response_header_items = list(response.headers.items())
+            declared_length = next(
+                (
+                    value
+                    for name, value in response_header_items
+                    if name.lower() == "content-length"
+                ),
+                None,
+            )
+            self.send_response(getattr(response, "status", 200))
+            for key, value in _forwardable_response_headers(response_header_items):
+                self.send_header(key, value)
+            if declared_length is not None:
+                # ``_forwardable_response_headers`` drops the framing header; re-emit
+                # the upstream value so a truncated success body raises
+                # IncompleteRead on the client instead of looking like a short 200.
+                self.send_header("Content-Length", declared_length)
+            self.end_headers()
             _relay_response_body(
                 response,
                 lambda chunk: (self.wfile.write(chunk), self.wfile.flush()),
@@ -369,11 +368,12 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             body = _read_request_body(self.rfile, self.headers) or b""
-        except ValueError:
+        except ValueError as exc:
             # Do not treat an unparsable Content-Length as an empty body and
-            # forward a corrupted request.
+            # forward a corrupted request.  Report the actual reason (invalid
+            # header, oversized body or truncated body), like the retry proxy.
             raw = json.dumps(
-                {"error": {"message": "invalid Content-Length header"}}
+                {"error": {"message": str(exc) or "invalid request body"}}
             ).encode()
             self.send_response(400)
             self.send_header("Content-Type", "application/json")
@@ -459,16 +459,27 @@ def start_prep_proxy(target_base: str, prep: Mapping[str, Any]) -> Tuple[str, st
             # embedded in non-secret parameter values; a raw parse_qsl
             # flattened ``?a=1;b=2`` into one mangled value.
             pairs = _query_pairs(parsed_target.query)
-            kept = [
-                (
-                    key,
-                    _redaction._redact_value_text(
-                        value, _secret_query_key, _redaction._authorization_key
-                    ),
+            kept = []
+            for key, value in pairs:
+                decoded_key = _redaction._decode_repeated(key)
+                decoded_value = _redaction._decode_repeated(value)
+                if (
+                    decoded_key is None
+                    or decoded_value is None
+                    or _secret_query_key(key)
+                    or _secret_query_key(decoded_key)
+                ):
+                    continue
+                kept.append(
+                    (
+                        key,
+                        _redaction._redact_value_text(
+                            value,
+                            _secret_query_key,
+                            _redaction._authorization_key,
+                        ),
+                    )
                 )
-                for key, value in pairs
-                if not _secret_query_key(key)
-            ]
             target_query = urllib.parse.urlencode(kept, doseq=True)
     except ValueError:
         target_query = ""

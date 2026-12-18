@@ -145,7 +145,9 @@ def scratch_root(env_var: str, prefix: str = "tests-",
         try:
             return Path(tempfile.mkdtemp(prefix=prefix, dir=str(cand))), True
         except OSError:
-            return None, False
+            # Try the next tmpfs candidate; only exhausting every candidate
+            # means "no tmpfs".
+            continue
     return None, False
 
 
@@ -313,6 +315,27 @@ def save_durations(path: Path, measured: Dict[str, Optional[float]],
             kept = previous[-(samples - 1):] if samples > 1 else []
             kept.append(round(number, 1))
             doc[name] = kept
+        # A JSON loader accepts NaN/Infinity in an unrelated legacy entry, but
+        # allow_nan=False cannot serialize it; sanitize every entry (not only
+        # the measured ones) so one corrupt sample cannot block all future
+        # updates.
+        cleaned_doc = {}
+        for name, values in doc.items():
+            if not isinstance(values, list):
+                continue
+            cleaned = []
+            for value in values:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    continue
+                try:
+                    numeric = float(value)
+                except (OverflowError, ValueError):
+                    continue
+                if math.isfinite(numeric) and numeric >= 0:
+                    cleaned.append(value)
+            if cleaned:
+                cleaned_doc[name] = cleaned
+        doc = cleaned_doc
         tmp = None
         try:
             fd, tmp_name = tempfile.mkstemp(

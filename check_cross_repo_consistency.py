@@ -275,7 +275,14 @@ def _redacted(value: Any) -> Any:
         for key, item in urllib.parse.parse_qsl(
             parsed.query.replace(";", "&"), keep_blank_values=True
         ):
-            if _credential_key(key):
+            decoded_key = _redaction._decode_repeated(key)
+            decoded_value = _redaction._decode_repeated(item)
+            if (
+                decoded_key is None
+                or decoded_value is None
+                or _credential_key(key)
+                or _credential_key(decoded_key)
+            ):
                 continue
             kept.append(
                 (

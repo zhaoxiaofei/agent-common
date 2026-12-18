@@ -277,6 +277,40 @@ class AnswerProblem:
         )
 
 
+def _refusal_text(value: object) -> str:
+    """A non-empty refusal payload, or ``""`` when the channel is absent."""
+    if value is None or value is False:
+        return ""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or text.lower() in ("false", "none", "null"):
+            return ""
+        return text
+    if isinstance(value, (list, tuple, dict)) and not value:
+        return ""
+    if value is True:
+        return "refused"
+    text = str(value).strip()
+    return text if text and text.lower() not in ("false", "none", "null") else ""
+
+
+def _error_text(value: object) -> str:
+    """A non-empty error-channel payload, or ``""`` when absent."""
+    if value is None or value is False:
+        return ""
+    if isinstance(value, dict):
+        message = value.get("message") or value.get("code") or value.get("detail")
+        if message:
+            return str(message).strip()
+        return "error payload" if value else ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple)):
+        return "error payload" if value else ""
+    text = str(value).strip()
+    return text if text and text.lower() not in ("false", "none", "null") else ""
+
+
 def classify_answer(
     choice: object, max_tokens: int, *, effort: Optional[str] = None
 ) -> AnswerProblem:
@@ -310,6 +344,25 @@ def classify_answer(
         # is remote input -- it must produce a verdict, not a crash.
         message = {}
     finish_reason = choice.get("finish_reason")
+    # The documented unfinished channels are inspected before the accepted
+    # finish-reason branch: a refusal or an error payload is not a deliverable
+    # answer however the completion "finished".
+    refusal = _refusal_text(message.get("refusal"))
+    if not refusal:
+        refusal = _refusal_text(choice.get("refusal"))
+    if refusal:
+        return AnswerProblem(
+            ANSWER_UNFINISHED,
+            "the provider refused the request: %s" % refusal,
+        )
+    error = _error_text(choice.get("error"))
+    if not error:
+        error = _error_text(message.get("error"))
+    if error:
+        return AnswerProblem(
+            ANSWER_UNFINISHED,
+            "the chat completion reported an error: %s" % error,
+        )
     # A non-string reason is remote garbage; membership in the accepted
     # frozenset would raise TypeError for an unhashable one (a list or dict),
     # and `finish_reason_error` already reports it as "did not finish

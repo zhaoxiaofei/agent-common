@@ -21,6 +21,7 @@ import ast
 import re
 import sys
 from pathlib import Path
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parent
 TESTS = ROOT / "tests"
@@ -85,7 +86,7 @@ def _test_modules(directory: Path) -> list:
     return modules
 
 
-def measure(tests_dir: Path = TESTS) -> dict:
+def measure(tests_dir: Optional[Path] = None) -> dict:
     """Count the suite's modules, cases and lines.
 
     Example: ``measure()["modules"]`` is the number of ``tests/test_*.py``
@@ -94,13 +95,17 @@ def measure(tests_dir: Path = TESTS) -> dict:
     Counterexample: a module that fails to parse is counted as a module but its
     cases are not guessed; the count only reflects valid Python.
     """
+    tests_dir = TESTS if tests_dir is None else Path(tests_dir)
     modules = _test_modules(tests_dir)
     cases = 0
     lines = 0
     for path in modules:
-        lines += len(path.read_text(encoding="utf-8").splitlines())
+        text = _readable_text(path)
+        if text is None:
+            continue
+        lines += len(text.splitlines())
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            tree = ast.parse(text)
         except SyntaxError:
             continue
         cases += sum(
@@ -111,13 +116,35 @@ def measure(tests_dir: Path = TESTS) -> dict:
     return {"modules": len(modules), "cases": cases, "lines": lines}
 
 
-def unexpected_run_modules(tests_dir: Path = TESTS) -> list:
+def _readable_text(path: Path) -> str:
+    """Read a module as UTF-8, or return ``""`` for an unreadable/binary file.
+
+    Returning a sentinel keeps :func:`measure` from crashing on a malformed
+    module; :func:`unreadable_modules` reports it as a checker FAIL.
+    """
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None  # type: ignore[return-value]
+
+
+def unreadable_modules(tests_dir: Optional[Path] = None) -> list:
+    """Test modules that could not be read as UTF-8 text."""
+    tests_dir = Path(TESTS if tests_dir is None else tests_dir)
+    unreadable = []
+    for path in _test_modules(tests_dir):
+        if _readable_text(path) is None:
+            unreadable.append(path.relative_to(tests_dir).as_posix())
+    return unreadable
+
+
+def unexpected_run_modules(tests_dir: Optional[Path] = None) -> list:
     """The run-named modules below ``tests_dir`` outside the frozen history.
 
     Nested modules are reported as paths relative to ``tests_dir`` so a new
     ``tests/sub/test_fix_bugs_verified_20270101.py`` cannot hide from the guard.
     """
-    tests_dir = Path(tests_dir)
+    tests_dir = Path(TESTS if tests_dir is None else tests_dir)
     unexpected = []
     for path in _test_modules(tests_dir):
         if not is_run_named(path):
@@ -128,9 +155,9 @@ def unexpected_run_modules(tests_dir: Path = TESTS) -> list:
     return unexpected
 
 
-def root_level_tests(root: Path = ROOT) -> list:
+def root_level_tests(root: Optional[Path] = None) -> list:
     """Test modules anywhere outside ``tests/`` (the suite lives in ``tests/``)."""
-    root = Path(root)
+    root = Path(ROOT if root is None else root)
     stray = []
     for path in _test_modules(root):
         relative = path.relative_to(root)
@@ -141,23 +168,29 @@ def root_level_tests(root: Path = ROOT) -> list:
 
 
 def main() -> int:
-    stats = measure()
+    stats = measure(TESTS)
     print(
         "OK suite: %d module(s), %d case(s), %d line(s)"
         % (stats["modules"], stats["cases"], stats["lines"])
     )
-    unexpected = unexpected_run_modules()
+    unexpected = unexpected_run_modules(TESTS)
     if unexpected:
         print(
             "FAIL new run-named test module(s): %s -- add the case to the topic "
             "module that owns it" % ", ".join(unexpected)
         )
-    stray = root_level_tests()
+    stray = root_level_tests(ROOT)
     if stray:
         print(
             "FAIL test module(s) outside tests/: %s" % ", ".join(stray)
         )
-    return 1 if (unexpected or stray) else 0
+    unreadable = unreadable_modules(TESTS)
+    if unreadable:
+        print(
+            "FAIL unreadable test module(s): %s -- a malformed or non-UTF8 "
+            "module must be fixed or removed" % ", ".join(unreadable)
+        )
+    return 1 if (unexpected or stray or unreadable) else 0
 
 
 if __name__ == "__main__":

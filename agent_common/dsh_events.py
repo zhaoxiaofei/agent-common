@@ -21,6 +21,13 @@ SUCCESS_STATUSES = frozenset(
 #: Reason kinds that are unambiguously failures.
 FAILURE_KINDS = frozenset({"error", "failed"})
 
+_LINE_BREAK_RE = _re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
+
+
+def _one_line(text: Any) -> str:
+    """Collapse control characters and line breaks into single spaces."""
+    return _LINE_BREAK_RE.sub(" ", str(text)).strip()
+
 
 def parse_event(line: Any) -> Optional[dict]:
     """The JSON object on one NDJSON line, or ``None`` for a non-event line.
@@ -416,9 +423,9 @@ def _redact_message(text: str) -> str:
             # has dataclasses, so the half-built module must be registered before it runs.
             _sys.modules.setdefault("_agent_common_recovery", _recovery)
             _spec.loader.exec_module(_recovery)
-        return _recovery.redact_text(text)
+        return _one_line(_recovery.redact_text(text))
     except Exception:  # pragma: no cover - redaction must never lose the failure
-        return _redact_urls(text)
+        return _one_line(_redact_urls(text))
 
 
 def _redact_urls(text: str) -> str:

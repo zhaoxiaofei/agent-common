@@ -587,17 +587,25 @@ DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 
 #: Every direct (non-harness) model API the three repos know about.  A
 #: ``key_env`` of ``None`` means the endpoint is local and keyless.
+def _catalog_key_env(model_id: str, fallback: Optional[str]) -> Optional[str]:
+    """The key environment variable owned by the shared catalog entry."""
+    value = (AGENT_MODELS.get(model_id) or {}).get("api_key_env")
+    if isinstance(value, str) and value.strip():
+        return value
+    return fallback
+
+
 API_PROVIDER_DEFAULTS: Dict[str, Dict[str, Optional[str]]] = {
     "qwen": {
         "base_url": QWEN_DEFAULT_BASE_URL,
         "model": QWEN_DEFAULT_MODEL,
-        "key_env": None,
+        "key_env": _catalog_key_env("qwen38-27b", "PAPER_QWEN_API_KEY"),
         "api_key": QWEN_DEFAULT_API_KEY,
     },
     "dots": {
         "base_url": DOTS_DEFAULT_BASE_URL,
         "model": DOTS_DEFAULT_MODEL,
-        "key_env": "DOTS_API_KEY",
+        "key_env": _catalog_key_env("dots3-note-preview", "DOTS_API_KEY"),
         "api_key": None,
     },
     "openrouter": {
@@ -669,8 +677,14 @@ def _refresh_catalog_constants() -> None:
     )
     API_PROVIDER_DEFAULTS["qwen"]["base_url"] = QWEN_DEFAULT_BASE_URL
     API_PROVIDER_DEFAULTS["qwen"]["model"] = QWEN_DEFAULT_MODEL
+    API_PROVIDER_DEFAULTS["qwen"]["key_env"] = _catalog_key_env(
+        "qwen38-27b", "PAPER_QWEN_API_KEY"
+    )
     API_PROVIDER_DEFAULTS["dots"]["base_url"] = DOTS_DEFAULT_BASE_URL
     API_PROVIDER_DEFAULTS["dots"]["model"] = DOTS_DEFAULT_MODEL
+    API_PROVIDER_DEFAULTS["dots"]["key_env"] = _catalog_key_env(
+        "dots3-note-preview", "DOTS_API_KEY"
+    )
 
 #: One name per shared agent knob: the key the generated provider config names
 #: for a custom endpoint, the model/name/prep request options, and the harness
@@ -735,7 +749,10 @@ def reasoning_effort_override() -> Optional[str]:
     if value not in REASONING_EFFORT_LEVELS:
         raise ConfigError(
             "unknown reasoning effort %r; use one of %s"
-            % (value, ", ".join(REASONING_EFFORT_LEVELS))
+            % (
+                _redacted_endpoint_text(value),
+                ", ".join(REASONING_EFFORT_LEVELS),
+            )
         )
     return value
 
@@ -792,7 +809,10 @@ def normalize_reasoning_effort(model: Any, level: str) -> str:
     if text not in REASONING_EFFORT_LEVELS:
         raise ConfigError(
             "unknown reasoning effort %r; use one of %s"
-            % (level, ", ".join(REASONING_EFFORT_LEVELS))
+            % (
+                _redacted_endpoint_text(str(level)),
+                ", ".join(REASONING_EFFORT_LEVELS),
+            )
         )
     family = str((AGENT_MODELS.get(normalize_agent_model(model)) or {}).get("family") or "")
     return (_EFFORT_WIRE_LEVELS.get(family) or {}).get(text, text)
@@ -917,7 +937,10 @@ def agent_harness_choice(value: Any) -> str:
     if name not in AGENT_HARNESSES:
         raise ValueError(
             "unknown harness %r; use one of %s"
-            % (value, ", ".join(AGENT_HARNESS_CHOICES))
+            % (
+                _redacted_endpoint_text(str(value)),
+                ", ".join(AGENT_HARNESS_CHOICES),
+            )
         )
     return name
 
@@ -1262,6 +1285,18 @@ class AgentSelection:
             # selection_problem but silently recorded an inconsistent pair, and
             # an unknown raw id on a config-owned selection is not a route.
             _reject_cross_family_raw_model(self, raw_model)
+            # Validate the harness/model pair for sentinel/None selections
+            # (including raw endpoint URLs) and for named selections' non-
+            # endpoint raw overrides; a named selection's historical raw-URL
+            # record shape is preserved for compatibility.
+            if (
+                self.model is None
+                or self.is_default
+                or not agent_model_is_endpoint(str(raw_model))
+            ):
+                pair_problem = _pair_problem(self.harness, raw_model)
+                if pair_problem:
+                    raise ConfigError(pair_problem)
             if self.model is None or self.is_default:
                 problem = _unknown_raw_model_problem(self, raw_model)
                 if problem:
@@ -1392,7 +1427,7 @@ class AgentSelection:
             "endpoint": endpoint_value,
             "model_name": model_name_value,
             "api_key_set": api_key_set,
-            "prep_keys": sorted(str(key) for key in self.prep_json),
+            "prep_keys": sorted(_prep_key_text(key) for key in self.prep_json),
         }
 
 
@@ -1429,12 +1464,15 @@ def resolve_agent_selection(
         if not isinstance(legacy_agent, str):
             raise ConfigError(
                 "unknown legacy agent %r; a legacy agent name must be a string"
-                % (legacy_agent,)
+                % (_redacted_endpoint_text(str(legacy_agent)),)
             )
         if legacy_agent not in LEGACY_AGENT_PAIRS:
             raise ConfigError(
                 "unknown legacy agent %r (expected one of %s)"
-                % (legacy_agent, ", ".join(LEGACY_AGENT_PAIRS))
+                % (
+                    _redacted_endpoint_text(legacy_agent),
+                    ", ".join(LEGACY_AGENT_PAIRS),
+                )
             )
         legacy_harness, legacy_model = LEGACY_AGENT_PAIRS[legacy_agent]
         if legacy_harness is None:
@@ -1472,7 +1510,8 @@ def resolve_agent_selection(
         raise ConfigError(
             "--agent-model-api-key / --agent-model-name / --agent-model-prep-json "
             "apply only to a custom endpoint URL passed as --agent-model, not to "
-            "the named model %r" % resolved_model
+            "the named model %r"
+            % (_redacted_endpoint_text(str(resolved_model)),)
         )
     if agent_model_is_endpoint(resolved_model):
         if resolved_harness != AGENT_HARNESS_DSH:
@@ -1481,7 +1520,10 @@ def resolve_agent_selection(
                 "(--agent-model %r): a chat-completions URL is the OpenAI Chat "
                 "Completions protocol, which the dsh harness speaks directly. "
                 "Use --agent-harness dsh (the default) for a custom endpoint."
-                % (resolved_harness, resolved_model)
+                % (
+                    resolved_harness,
+                    redact_endpoint_url(str(resolved_model)),
+                )
             )
         endpoint_base(str(resolved_model))
         credential = endpoint_credentials(str(resolved_model))
@@ -2476,16 +2518,25 @@ def _non_secret_query(url: Any) -> str:
         parsed = urllib.parse.urlsplit(str(url or ""))
     except ValueError:
         return ""
-    kept = [
-        (
-            key,
-            _redaction._redact_value_text(
-                value, _credential_key, _redaction._authorization_key
-            ),
+    kept = []
+    for key, value in _query_pairs(parsed.query):
+        decoded_key = _redaction._decode_repeated(key)
+        decoded_value = _redaction._decode_repeated(value)
+        if (
+            decoded_key is None
+            or decoded_value is None
+            or _secret_query_key(key)
+            or _secret_query_key(decoded_key)
+        ):
+            continue
+        kept.append(
+            (
+                key,
+                _redaction._redact_value_text(
+                    value, _credential_key, _redaction._authorization_key
+                ),
+            )
         )
-        for key, value in _query_pairs(parsed.query)
-        if not _secret_query_key(key)
-    ]
     return urllib.parse.urlencode(kept, doseq=True) if kept else ""
 
 
@@ -3424,6 +3475,18 @@ def effective_agent_model(cmd: Sequence[Any]) -> Dict[str, Any]:
     }
 
 
+def _prep_key_text(key: Any) -> str:
+    """A prep mapping key as redacted text (bytes decoded, not repr-ed)."""
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            text = bytes(key).decode("utf-8")
+        except UnicodeDecodeError:
+            text = repr(bytes(key))
+    else:
+        text = str(key)
+    return _redacted_endpoint_text(text) or ""
+
+
 def redact_prep_object(
     value: Any,
     *,
@@ -3452,43 +3515,52 @@ def redact_prep_object(
     if _depth > 64:
         return "[TRUNCATED]"
     seen = _seen if _seen is not None else set()
-    if isinstance(value, (dict, list, tuple)):
+    if isinstance(value, Mapping):
         marker = id(value)
         if marker in seen:
             return "[CYCLE]"
         seen.add(marker)
         try:
-            if isinstance(value, dict):
-                # A header pair names its credential in the sibling ``name``
-                # field (``{"name": "Authorization", "value": "Bearer ..."}``);
-                # the ``value`` key itself does not look like a credential, so
-                # it used to be printed verbatim.
-                header_name = value.get("name")
-                if "value" in value and header_name is not None and _credential_key(
-                    header_name
-                ):
-                    pair = {}
-                    for key, item in value.items():
-                        if str(key).lower() == "value":
-                            pair[str(key)] = "[REDACTED]"
-                        else:
-                            pair[str(key)] = redact_prep_object(
-                                item, _seen=seen, _depth=_depth + 1
-                            )
-                    return pair
-                result = {}
+            # A header pair names its credential in the sibling ``name``
+            # field (``{"name": "Authorization", "value": "Bearer ..."}``);
+            # the ``value`` key itself does not look like a credential, so
+            # it used to be printed verbatim.
+            header_name = value.get("name")
+            if "value" in value and header_name is not None and _credential_key(
+                header_name
+            ):
+                pair = {}
                 for key, item in value.items():
-                    if _credential_key(key):
-                        # A secret-named key masks its whole value, whatever its
-                        # type: a list/dict under `api_key` used to lose the key
-                        # context when the recursion descended into it and
-                        # returned the credential unchanged.
-                        result[str(key)] = "[REDACTED]"
+                    key_text = _prep_key_text(key)
+                    if str(key).lower() == "value":
+                        pair[key_text] = "[REDACTED]"
                     else:
-                        result[str(key)] = redact_prep_object(
+                        pair[key_text] = redact_prep_object(
                             item, _seen=seen, _depth=_depth + 1
                         )
-                return result
+                return pair
+            result = {}
+            for key, item in value.items():
+                key_text = _prep_key_text(key)
+                if _credential_key(key):
+                    # A secret-named key masks its whole value, whatever its
+                    # type: a list/dict under `api_key` used to lose the key
+                    # context when the recursion descended into it and
+                    # returned the credential unchanged.
+                    result[key_text] = "[REDACTED]"
+                else:
+                    result[key_text] = redact_prep_object(
+                        item, _seen=seen, _depth=_depth + 1
+                    )
+            return result
+        finally:
+            seen.discard(marker)
+    if isinstance(value, (list, tuple)):
+        marker = id(value)
+        if marker in seen:
+            return "[CYCLE]"
+        seen.add(marker)
+        try:
             if isinstance(value, list):
                 if (
                     len(value) == 2
@@ -3521,4 +3593,16 @@ def redact_prep_object(
         # A URL-shaped or credential-bearing string value is a secret even
         # under an ordinary key such as ``endpoint``/``base_url``; mask it.
         return _redacted_endpoint_text(value)
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = repr(raw)
+        redacted = _redacted_endpoint_text(text)
+        if redacted == text:
+            return value
+        if isinstance(value, bytearray):
+            return bytearray(redacted.encode("utf-8"))
+        return redacted
     return value

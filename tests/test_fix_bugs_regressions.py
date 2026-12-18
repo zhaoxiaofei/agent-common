@@ -1751,5 +1751,554 @@ class CatalogMissingProviderTests(unittest.TestCase):
         self.assertIn('provider: "openai"', patch)
 
 
+class EndpointRedactionWaveTests(unittest.TestCase):
+    """F01/F02/F03/F04/F35: encoded query credentials and URL identity."""
+
+    def test_double_encoded_query_credentials_are_detected_and_split(self):
+        secret = "SUPERSECRET123"
+        url = "https://h/v1?x=a%2526api_key%253D" + secret
+        safe, extracted = endpoint.split_endpoint_credentials(url)
+        self.assertNotIn(secret, safe)
+        self.assertEqual(extracted, secret)
+        self.assertIn("embedded credential", endpoint.endpoint_credentials(url))
+        self.assertTrue(redaction.query_carries_credential("x=a%26api_key%3D" + secret))
+        self.assertTrue(llm_retry._query_carries_credential("x=a%26api_key%3D" + secret))
+        self.assertNotIn(
+            secret, redaction._redact_value_text(url)
+        )
+        self.assertNotIn(
+            secret, model_runtime._non_secret_query(url)
+        )
+        self.assertNotIn(secret, check_model_catalog._redacted_url(url))
+        self.assertNotIn(secret, check_cross_repo_consistency._redacted(url))
+
+    def test_encoded_credential_query_key_is_detected_and_split(self):
+        url = "https://h/v1?api%255Fkey=SECRET"
+        safe, extracted = endpoint.split_endpoint_credentials(url)
+        self.assertNotIn("SECRET", safe)
+        self.assertEqual(extracted, "SECRET")
+        self.assertTrue(endpoint.endpoint_credentials(url))
+        self.assertTrue(redaction.query_carries_credential("api%255Fkey=SECRET"))
+
+    def test_embedded_credentials_agree_between_public_and_private_predicates(self):
+        for query in ("x=api_key=SECRET", "y=token=SECRET", "redirect=https://u:pw@h/v1"):
+            with self.subTest(query=query):
+                self.assertTrue(redaction.query_carries_credential(query))
+                self.assertTrue(llm_retry._query_carries_credential(query))
+
+    def test_split_keeps_query_spelling_when_no_credential_exists(self):
+        for url in (
+            "https://h/v1?a=1;b=2",
+            "https://h/v1?flag",
+            "https://h/v1?x=a%20b",
+            "https://h/v1?x=%41",
+            "https://h/v1?a=1&&b=2",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(endpoint.split_endpoint_credentials(url), (url, ""))
+
+    def test_endpoint_base_strips_root_credential_slash(self):
+        self.assertEqual(
+            endpoint.endpoint_base("https://host/api_key=SECRET"), "https://host"
+        )
+
+    def test_opaque_scheme_address_with_credential_query_is_preserved(self):
+        self.assertEqual(
+            redaction._redact_value_text("mailto:alice@example.com?token=SECRET"),
+            "mailto:alice@example.com?token=<redacted>",
+        )
+        self.assertEqual(
+            redaction._redact_value_text("mailto:alice@example.com"),
+            "mailto:alice@example.com",
+        )
+
+
+class RecoveryWaveTests(unittest.TestCase):
+    """F05/F06/F07/F09/F10/F11/F13/F16: journal and report durability."""
+
+    def test_redact_value_scans_arbitrary_objects_and_non_string_keys(self):
+        secret = "SUPERSECRET123"
+        record = recovery.RecoveryRecord(
+            run_id="r",
+            event_id="e",
+            timestamp="t",
+            sequence=1,
+            code="X",
+            tier=3,
+            operation="op",
+            failure="f",
+            recovery_action="a",
+            context={
+                Path("/tmp/api_key=" + secret): 1,
+                "err": ValueError("api_key=" + secret),
+            },
+        )
+        rendered = json.dumps(record.to_dict())
+        self.assertNotIn(secret, rendered)
+
+    def test_start_and_failed_start_redact_run_id_and_fallback_filename(self):
+        secret = "SECRET123"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal = recovery.RecoveryJournal(
+                root / "rec", "run-token=" + secret
+            )
+            self.assertTrue(journal.start({}))
+            saved = (root / "rec" / "run.json").read_text(encoding="utf-8")
+            self.assertNotIn(secret, saved)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            blocker = root / "blocker"
+            blocker.write_text("x", encoding="utf-8")
+            fallback = root / "fallback"
+            journal = recovery.RecoveryJournal(
+                blocker / "rec",
+                "run-token=" + secret,
+                fallback_directory=fallback,
+            )
+            self.assertFalse(journal.start())
+            files = list(fallback.iterdir())
+            self.assertTrue(files)
+            for path in files:
+                self.assertNotIn(secret, path.name)
+                self.assertNotIn(secret, path.read_text(encoding="utf-8"))
+
+    def test_fallback_report_preserves_earlier_sections(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fallback = root / "fallback"
+            fallback.mkdir()
+            report = recovery.MarkdownReport(
+                root / "missing" / "RECOVERY.md",
+                fallback_path=fallback / "RECOVERY.md",
+            )
+            report.upsert_section("r1", "one")
+            report.upsert_section("r2", "two")
+            text = (fallback / "RECOVERY.md").read_text(encoding="utf-8")
+            self.assertIn("recovery-run:r1", text)
+            self.assertIn("recovery-run:r2", text)
+            self.assertEqual(report.read(), text)
+            report.upsert_section(
+                "live",
+                recovery.render_run_markdown(
+                    "live", status="in_progress", records=[]
+                ),
+            )
+            self.assertEqual(report.mark_interrupted("live"), 0)
+
+    def test_finalize_considers_pending_records_for_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            blocker = root / "blocker"
+            blocker.write_text("x", encoding="utf-8")
+            journal = recovery.RecoveryJournal(blocker / "rec", "r1")
+            self.assertFalse(journal.start())
+            self.assertFalse(
+                journal.append(
+                    {
+                        "outcome": "degraded",
+                        "human_review": True,
+                        "event_id": "r1-0001",
+                    }
+                )
+            )
+            self.assertEqual(len(journal.pending), 1)
+            manifest = journal.finalize("completed")
+            self.assertEqual(manifest["status"], "partial")
+            self.assertEqual(manifest["pending_events"], 1)
+
+    def test_shared_fallback_directory_keeps_runs_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fallback = root / "fallback"
+            b1 = root / "b1"
+            b2 = root / "b2"
+            b1.write_text("x", encoding="utf-8")
+            b2.write_text("x", encoding="utf-8")
+            j1 = recovery.RecoveryJournal(
+                b1 / "rec", "r1", fallback_directory=fallback
+            )
+            j2 = recovery.RecoveryJournal(
+                b2 / "rec", "r2", fallback_directory=fallback
+            )
+            j1.append({"code": "a"})
+            j2.append({"code": "b"})
+            self.assertEqual(
+                [item["event_id"] for item in j1.records()], ["r1-0001"]
+            )
+            self.assertEqual(
+                [item["event_id"] for item in j2.records()], ["r2-0001"]
+            )
+
+    def test_guard_work_keeps_original_failure_and_caller_code(self):
+        controller = recovery.RecoveryController(run_id="r")
+
+        def boom():
+            raise RuntimeError("ORIGINAL_CAUSE")
+
+        def bad_fallback(exc):
+            raise ValueError("FALLBACK_CAUSE")
+
+        result = controller.guard_work(
+            "op", boom, code="CALLER_CODE", fallback=bad_fallback
+        )
+        rendered = json.dumps(result.record.to_dict())
+        self.assertIn("ORIGINAL_CAUSE", rendered)
+        self.assertIn("CALLER_CODE", rendered)
+        self.assertIn("FALLBACK_CAUSE", rendered)
+
+    def test_finalize_handles_infinite_summary_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = recovery.RecoveryJournal(Path(directory) / "rec", "r")
+            manifest = journal.finalize(
+                "completed",
+                summary={"outcomes": {"degraded": float("inf")}},
+            )
+            self.assertEqual(manifest["status"], "partial")
+
+    def test_report_surrogate_body_becomes_report_write_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fallback = root / "fallback"
+            fallback.mkdir()
+            report = recovery.MarkdownReport(
+                root / "RECOVERY.md", fallback_path=fallback / "RECOVERY.md"
+            )
+            with self.assertRaises(recovery.ReportWriteError):
+                report.upsert_section("r1", "body \ud800")
+            self.assertEqual(list(root.glob(".RECOVERY.md.tmp-*")), [])
+
+
+class ModelRuntimeWaveTests(unittest.TestCase):
+    """F22/F24/F26/F29/F30/F31: diagnostic and artifact redaction."""
+
+    def test_error_messages_do_not_echo_credentials(self):
+        secret = "SUPERSECRET123"
+        cases = [
+            lambda: model_runtime.agent_harness_choice("token=" + secret),
+            lambda: model_runtime.resolve_agent_selection(
+                harness="https://u:%s@h/v1" % secret, model="qwen38-27b"
+            ),
+            lambda: model_runtime.resolve_agent_selection(
+                legacy_agent="token=" + secret
+            ),
+        ]
+        for call in cases:
+            with self.assertRaises((ValueError, model_runtime.ConfigError)) as caught:
+                call()
+            self.assertNotIn(secret, str(caught.exception))
+        with mock.patch.dict(
+            os.environ, {"PAPER_AGENT_REASONING_EFFORT": "token=" + secret}, clear=False
+        ):
+            with self.assertRaises(model_runtime.ConfigError) as caught:
+                model_runtime.reasoning_effort_override()
+            self.assertNotIn(secret, str(caught.exception))
+        with mock.patch.object(model_runtime, "REJECT_ENDPOINT_CREDENTIALS", False):
+            with self.assertRaises(model_runtime.ConfigError) as caught:
+                model_runtime.resolve_agent_selection(
+                    harness="gpt-codex",
+                    model="https://user:%s@host/v1" % secret,
+                )
+            self.assertNotIn(secret, str(caught.exception))
+
+    def test_prep_object_redacts_mappings_bytes_and_keys(self):
+        from types import MappingProxyType
+
+        secret = "SUPERSECRET123"
+        mapping = MappingProxyType({"api_key": secret})
+        self.assertNotIn(secret, repr(model_runtime.redact_prep_object(mapping)))
+        self.assertNotIn(
+            secret,
+            repr(model_runtime.redact_prep_object({"h": ("api_key=" + secret).encode()})),
+        )
+        selection = model_runtime.AgentSelection(
+            harness="dsh",
+            model="m",
+            prep_json={"x=https://u:%s@h" % secret: 1},
+        )
+        self.assertNotIn(secret, repr(selection))
+        self.assertNotIn(secret, json.dumps(selection.to_record()))
+
+    def test_to_record_rejects_unsupported_sentinel_raw_overrides(self):
+        for harness in ("gpt-codex", "claude-code"):
+            with self.subTest(harness=harness):
+                selection = model_runtime.AgentSelection(
+                    harness=harness, model="default"
+                )
+                with self.assertRaises(model_runtime.ConfigError):
+                    selection.to_record(raw_model="https://user:pw@host/v1")
+        with self.assertRaises(model_runtime.ConfigError):
+            model_runtime.AgentSelection(
+                harness="gpt-codex", model="default"
+            ).to_record(raw_model="claude-opus")
+
+    def test_provider_defaults_key_env_tracks_catalog_reload(self):
+        original = model_runtime._MODEL_CATALOG_PATH
+        document = json.loads(original.read_text(encoding="utf-8"))
+        for entry in document["models"]:
+            if entry["id"] == "dots3-note-prev":
+                entry["api_key_env"] = "CUSTOM_DOTS_KEY"
+            if entry["id"] == "qwen3.8-27b":
+                entry["api_key_env"] = "CUSTOM_QWEN_KEY"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model_catalog.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            model_runtime._MODEL_CATALOG_PATH = path
+            try:
+                model_runtime.reload_model_catalog()
+                self.assertEqual(
+                    model_runtime.model_fact("dots3-note-preview", "api_key_env"),
+                    "CUSTOM_DOTS_KEY",
+                )
+                self.assertEqual(
+                    model_runtime.API_PROVIDER_DEFAULTS["dots"]["key_env"],
+                    "CUSTOM_DOTS_KEY",
+                )
+                self.assertEqual(
+                    model_runtime.API_PROVIDER_DEFAULTS["qwen"]["key_env"],
+                    "CUSTOM_QWEN_KEY",
+                )
+            finally:
+                model_runtime._MODEL_CATALOG_PATH = original
+                model_runtime.reload_model_catalog()
+
+    def test_generated_yaml_does_not_leak_model_credentials(self):
+        secret = "SUPERSECRET123"
+        overlay = llm_retry.dots_dsh_overlay(
+            model="api_key=" + secret,
+            base_url="https://host/v1",
+            context_window=1000,
+            max_tokens=100,
+        )
+        self.assertNotIn(secret, overlay)
+        self.assertNotIn(
+            secret, llm_retry.compaction_basic_yaml(model="api_key=" + secret)
+        )
+
+    def test_malformed_policy_sections_are_rejected_not_silently_defaulted(self):
+        for policy in ({"retry": []}, {"dots": "bad"}, {"compaction": 3}):
+            with self.subTest(policy=policy):
+                with self.assertRaises(ValueError):
+                    llm_retry._merge_policy(policy)
+        self.assertEqual(
+            llm_retry._merge_policy({"retry": None})["retry"]["max_retries"], 10
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "llm_policy.json"
+            path.write_text(json.dumps({"retry": []}), encoding="utf-8")
+            loaded = llm_retry.load_policy(path)
+            self.assertEqual(
+                loaded["retry"]["max_retries"],
+                llm_retry.DEFAULT_POLICY["retry"]["max_retries"],
+            )
+
+
+class UtilityWaveTests(unittest.TestCase):
+    """F17/F19/F20/F33/F34/F37-F41/F43: utility and checker fixes."""
+
+    def test_chat_refusal_and_error_channels_are_unfinished(self):
+        refusal = chat.classify_answer(
+            {
+                "finish_reason": "stop",
+                "message": {"content": None, "refusal": "no"},
+            },
+            100,
+        )
+        self.assertEqual(refusal.kind, chat.ANSWER_UNFINISHED)
+        self.assertTrue(refusal.message)
+        error = chat.classify_answer(
+            {
+                "finish_reason": "stop",
+                "message": {"content": "ok"},
+                "error": {"message": "boom"},
+            },
+            100,
+        )
+        self.assertEqual(error.kind, chat.ANSWER_UNFINISHED)
+        self.assertIn("boom", error.message)
+
+    def test_dsh_failure_text_is_one_line(self):
+        failure = dsh_events.classify_turn_end(
+            {
+                "type": "turn_end",
+                "reason": {
+                    "kind": "error",
+                    "error": {"message": "line1\nline2\r\nline3"},
+                },
+            }
+        )
+        self.assertNotIn("\n", failure.message)
+        self.assertNotIn("\n", failure.one_line())
+        self.assertNotIn("\n", failure.detail.get("excerpt", ""))
+
+    def test_save_durations_heals_unrelated_nan_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "durations.json"
+            path.write_text('{"a": [NaN], "b": [1.0]}', encoding="utf-8")
+            testperf.save_durations(path, {"c": 2.0})
+            document = json.loads(path.read_text(encoding="utf-8"))
+            json.dumps(document, allow_nan=False)
+            self.assertEqual(document["b"], [1.0])
+            self.assertEqual(document["c"], [2.0])
+
+    def test_scratch_root_tries_next_tmpfs_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "first"
+            second = root / "second"
+            first.mkdir()
+            second.mkdir()
+            created = second / "tests-ok"
+            calls = []
+
+            def fake_mkdtemp(prefix, dir=None):
+                calls.append(dir)
+                if Path(dir) == first:
+                    raise OSError("no space")
+                return str(created)
+
+            with mock.patch.object(
+                testperf, "TMPFS_CANDIDATES", (str(first), str(second))
+            ), mock.patch.object(
+                testperf, "is_tmpfs", return_value=True
+            ), mock.patch.object(
+                testperf.shutil, "disk_usage", return_value=mock.Mock(free=10**12)
+            ), mock.patch.object(
+                testperf.tempfile, "mkdtemp", side_effect=fake_mkdtemp
+            ):
+                result, owned = testperf.scratch_root("NO_SUCH_ENV")
+            self.assertEqual(result, created)
+            self.assertTrue(owned)
+            self.assertEqual(calls, [str(first), str(second)])
+
+    def test_prep_proxy_closes_response_when_header_write_fails(self):
+        from email.message import Message
+        from agent_common import proxy as proxy_module
+
+        class Response:
+            closed = False
+            headers = Message()
+            status = 200
+
+            def close(self):
+                self.closed = True
+
+        response = Response()
+
+        class Opener:
+            def open(self, request, timeout=None):
+                return response
+
+        handler = object.__new__(model_runtime._PrepProxyHandler)
+        handler.server = mock.Mock(target_base="https://host/v1", target_query="", prep={})
+        handler.path = "/v1/chat"
+        handler.headers = Message()
+        handler.wfile = io.BytesIO()
+        handler.request_version = "HTTP/1.0"
+        handler.requestline = "GET /v1/chat HTTP/1.0"
+        handler._headers_buffer = []
+        handler.command = "GET"
+        handler.send_response = mock.Mock(side_effect=OSError("client gone"))
+        with mock.patch.object(proxy_module, "_PREP_OPENER", Opener()):
+            with self.assertRaises(OSError):
+                handler._forward("GET")
+        self.assertTrue(response.closed)
+
+    def test_prep_proxy_reports_truncated_body_reason(self):
+        from email.message import Message
+
+        handler = object.__new__(model_runtime._PrepProxyHandler)
+        handler.server = mock.Mock(target_base="https://host/v1", target_query="", prep={})
+        handler.path = "/v1/chat"
+        handler.headers = Message()
+        handler.headers["Content-Length"] = "100"
+        handler.rfile = io.BytesIO(b"")
+        handler.wfile = io.BytesIO()
+        handler.request_version = "HTTP/1.0"
+        handler.requestline = "POST /v1/chat HTTP/1.0"
+        handler._headers_buffer = []
+        handler.command = "POST"
+        handler.do_POST()
+        output = handler.wfile.getvalue().decode("utf-8")
+        self.assertIn("truncated request body", output)
+        self.assertNotIn("invalid Content-Length header", output)
+
+    def test_vocabulary_problem_fails_shared_checks(self):
+        for module in (check_model_catalog, check_llm_policy):
+            with self.subTest(module=module.__name__):
+                output = io.StringIO()
+                with mock.patch.object(
+                    redaction, "VOCABULARY_PROBLEM", "damaged vocabulary"
+                ), contextlib.redirect_stdout(output):
+                    code = module.main()
+                self.assertEqual(code, 1)
+                self.assertIn("damaged vocabulary", output.getvalue())
+
+    def test_model_catalog_requires_served_default_reasoning_level(self):
+        document = json.loads(
+            check_model_catalog.CANONICAL.read_text(encoding="utf-8")
+        )
+        for entry in document["models"]:
+            if entry["id"] == "qwen3.8-27b":
+                entry.pop("default_reasoning_level", None)
+                entry.pop("default_reasoning_evidence", None)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model_catalog.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            output = io.StringIO()
+            with mock.patch.object(
+                check_model_catalog, "CANONICAL", path
+            ), mock.patch.object(
+                check_model_catalog, "COPIES", []
+            ), contextlib.redirect_stdout(output):
+                code = check_model_catalog.main()
+        self.assertEqual(code, 1)
+        self.assertIn("missing default_reasoning_level", output.getvalue())
+
+    def test_llm_policy_copies_reports_policy_digest(self):
+        policy_digest = check_llm_policy.digest(check_llm_policy.CANONICAL_JSON)
+        module_digest = check_llm_policy.digest(check_llm_policy.CANONICAL_MODULE)
+        self.assertNotEqual(policy_digest[:16], module_digest[:16])
+        with tempfile.TemporaryDirectory() as directory:
+            copy_dir = Path(directory)
+            (copy_dir / "llm_policy.json").write_bytes(
+                check_llm_policy.CANONICAL_JSON.read_bytes()
+            )
+            (copy_dir / "llm_retry.py").write_bytes(
+                check_llm_policy.CANONICAL_MODULE.read_bytes()
+            )
+            output = io.StringIO()
+            with mock.patch.object(
+                check_llm_policy, "COPIES", (copy_dir,)
+            ), mock.patch.object(
+                check_llm_policy.sys, "argv", ["check_llm_policy.py", "--copies"]
+            ), contextlib.redirect_stdout(output):
+                code = check_llm_policy.main()
+        self.assertEqual(code, 0)
+        self.assertIn(policy_digest[:16], output.getvalue())
+        self.assertNotIn(module_digest[:16], output.getvalue())
+
+    def test_test_growth_reports_non_utf8_module(self):
+        import check_test_growth
+
+        with tempfile.TemporaryDirectory() as directory:
+            tests_dir = Path(directory) / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "test_bad.py").write_bytes(b"\xff\xfe\x00")
+            stats = check_test_growth.measure(tests_dir)
+            self.assertEqual(stats["modules"], 1)
+            self.assertEqual(
+                check_test_growth.unreadable_modules(tests_dir),
+                ["test_bad.py"],
+            )
+
+    def test_conftest_docstring_describes_tests_suite(self):
+        text = (
+            Path(__file__).resolve().parents[1] / "conftest.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("tests/test_*.py", text)
+        self.assertNotIn("top-level ``test_*.py`` set", text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -160,7 +160,7 @@ def main() -> int:
         )
 
     try:
-        canonical_digest = digest(CANONICAL_JSON)
+        policy_digest = digest(CANONICAL_JSON)
         document = json.loads(CANONICAL_JSON.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError) as exc:
         # RecursionError is not a ValueError; a deeply nested document used to
@@ -272,13 +272,13 @@ def main() -> int:
                 continue
             try:
                 copy_digest = digest(copy)
-                canonical_digest = digest(CANONICAL_DIR / name)
+                canonical_copy_digest = digest(CANONICAL_DIR / name)
             except OSError as exc:
                 problems.append(
                     "cannot read %s copy %s: %s" % (name, copy, exc)
                 )
                 continue
-            if copy_digest != canonical_digest:
+            if copy_digest != canonical_copy_digest:
                 problems.append("copy differs from canonical: %s" % copy)
 
     # The paper-refine adapters now consume the shared runtime rather than
@@ -321,6 +321,19 @@ def main() -> int:
             if not _uses_attribute(tree, aliases, "RETRY_SCHEDULE"):
                 problems.append("%s does not use the shared retry schedule" % adapter)
 
+    try:
+        from agent_common import redaction as _redaction_check
+
+        if _redaction_check.VOCABULARY_PROBLEM:
+            problems.append(
+                "credential vocabulary problem: %s"
+                % _redaction_check.VOCABULARY_PROBLEM
+            )
+    except Exception as exc:  # noqa: BLE001 - a checker reports, never crashes
+        problems.append(
+            "cannot check credential vocabulary: %s: %s"
+            % (type(exc).__name__, exc)
+        )
     if problems:
         for problem in problems:
             print("FAIL %s" % problem)
@@ -328,12 +341,12 @@ def main() -> int:
     if "--copies" in sys.argv[1:]:
         print(
             "OK schedule %r; canonical and %d submodule checkout(s) share sha256 %s"
-            % (expected, len(COPIES), canonical_digest[:16])
+            % (expected, len(COPIES), policy_digest[:16])
         )
     else:
         print(
             "OK schedule %r; canonical sha256 %s (copies not compared: pass "
-            "--copies at release time)" % (expected, canonical_digest[:16])
+            "--copies at release time)" % (expected, policy_digest[:16])
         )
     return 0
 

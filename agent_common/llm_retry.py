@@ -254,8 +254,13 @@ def _merge_policy(document: Mapping[str, Any]) -> Dict[str, Any]:
     policy = _copy(DEFAULT_POLICY)
     for section in ("retry", "dots", "compaction"):
         incoming = document.get(section)
-        if not isinstance(incoming, Mapping):
+        if incoming is None:
             continue
+        if not isinstance(incoming, Mapping):
+            raise ValueError(
+                "%s must be a mapping, not %r"
+                % (section, type(incoming).__name__)
+            )
         policy[section].update(
             {key: value for key, value in incoming.items() if value is not None}
         )
@@ -948,7 +953,11 @@ def _query_carries_credential(query: str) -> bool:
         # A query too malformed to inspect is not safe to forward verbatim.
         return True
     for key, value in pairs:
-        if _credential_query_key(key):
+        decoded_key = _redaction._decode_repeated(key)
+        decoded_value = _redaction._decode_repeated(value)
+        if decoded_key is None or decoded_value is None:
+            return True
+        if _credential_query_key(key) or _credential_query_key(decoded_key):
             return True
         if value and _redaction._redact_value_text(
             value, _credential_query_key, _redaction._authorization_key
@@ -1286,6 +1295,14 @@ def dots_compaction(policy: Optional[Mapping[str, Any]] = None) -> Dict[str, Any
     return copy.deepcopy(_merge_policy(policy or load_policy())["dots"])
 
 
+def _redacted_model_text(model: Any) -> str:
+    """A model id safe to emit into a generated agent-readable YAML artifact."""
+    text = str(model or "")
+    return _redaction._redact_value_text(
+        text, _credential_query_key, _redaction._authorization_key
+    )
+
+
 def compaction_basic_yaml(
     policy: Optional[Mapping[str, Any]] = None,
     indent: str = "",
@@ -1306,6 +1323,7 @@ def compaction_basic_yaml(
     document = _merge_policy(policy or load_policy())
     dots = document["dots"]
     compaction = document["compaction"]
+    safe_model = _redacted_model_text(model)
     return (
         "%s- id: compaction-basic\n"
         "%s  config:\n"
@@ -1320,7 +1338,7 @@ def compaction_basic_yaml(
             indent,
             _yaml_scalar(dots["compaction_provider"]),
             indent,
-            json.dumps(model),
+            json.dumps(safe_model),
             indent,
             int(compaction.get("summarization_max_tokens") or 16384),
             indent,
@@ -1428,18 +1446,29 @@ def _overlay_base_url(value: Any) -> str:
     # A gateway may require a non-secret query parameter; keep it (and drop
     # only credential-named values) so the generated baseURL stays routable.
     try:
-        kept = [
-            (
-                key,
-                _redaction._redact_value_text(
-                    value, _credential_query_key, _redaction._authorization_key
-                ),
+        kept = []
+        for key, value in urllib.parse.parse_qsl(
+            parsed.query.replace(";", "&"), keep_blank_values=True
+        ):
+            decoded_key = _redaction._decode_repeated(key)
+            decoded_value = _redaction._decode_repeated(value)
+            if (
+                decoded_key is None
+                or decoded_value is None
+                or _credential_query_key(key)
+                or _credential_query_key(decoded_key)
+            ):
+                continue
+            kept.append(
+                (
+                    key,
+                    _redaction._redact_value_text(
+                        value,
+                        _credential_query_key,
+                        _redaction._authorization_key,
+                    ),
+                )
             )
-            for key, value in urllib.parse.parse_qsl(
-                parsed.query.replace(";", "&"), keep_blank_values=True
-            )
-            if not _credential_query_key(key)
-        ]
     except ValueError:
         kept = []
     query = urllib.parse.urlencode(kept, doseq=True) if kept else ""
@@ -1496,6 +1525,7 @@ def dots_dsh_overlay(
     document = _merge_policy(policy or load_policy())
     dots = document["dots"]
     compaction = document["compaction"]
+    model = _redacted_model_text(model)
     # Validate the capacities: bool/float/string values were coerced/truncated
     # by int() (``True`` became 1, ``10.9`` became 10); the catalog contract
     # requires exact integers, and 0/negative values are rejected too.
