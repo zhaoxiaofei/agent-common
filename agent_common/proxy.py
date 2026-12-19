@@ -41,11 +41,14 @@ from .endpoint import (
 )
 from .errors import config_error
 from .llm_retry import (
+    MAX_RESPONSE_BODY_BYTES,
+    ResponseBodyTooLargeError,
     _PROXY_REGISTRY as _SHARED_PROXY_REGISTRY,
     _append_merged_query as _append_query,
     _forwardable_request_headers,
     _forwardable_response_headers,
     _query_carries_credential,
+    _read_bounded_body,
     _read_request_body,
     _reject_dot_segments,
     _relay_response_body,
@@ -254,8 +257,12 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
                         self.wfile.write(raw)
                     return
                 try:
-                    raw = exc.read()
-                except (OSError, http.client.HTTPException) as read_error:
+                    raw = _read_bounded_body(exc)
+                except (
+                    OSError,
+                    http.client.HTTPException,
+                    ResponseBodyTooLargeError,
+                ) as read_error:
                     # A truncated upstream error body makes ``read()`` raise
                     # IncompleteRead.  Without this guard it escaped the handler,
                     # closed the client connection and hid the upstream status.
@@ -323,6 +330,21 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
                 ),
                 None,
             )
+            if declared_length is not None:
+                try:
+                    declared_bytes = int(declared_length)
+                except (TypeError, ValueError):
+                    declared_bytes = None
+                if (
+                    declared_bytes is not None
+                    and declared_bytes > MAX_RESPONSE_BODY_BYTES
+                ):
+                    self._send_error(
+                        502,
+                        "upstream response body is larger than %d bytes"
+                        % MAX_RESPONSE_BODY_BYTES,
+                    )
+                    return
             self.send_response(getattr(response, "status", 200))
             for key, value in _forwardable_response_headers(response_header_items):
                 self.send_header(key, value)
@@ -332,10 +354,17 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
                 # IncompleteRead on the client instead of looking like a short 200.
                 self.send_header("Content-Length", declared_length)
             self.end_headers()
-            _relay_response_body(
-                response,
-                lambda chunk: (self.wfile.write(chunk), self.wfile.flush()),
-            )
+            try:
+                _relay_response_body(
+                    response,
+                    lambda chunk: (self.wfile.write(chunk), self.wfile.flush()),
+                    limit=MAX_RESPONSE_BODY_BYTES,
+                )
+            except ResponseBodyTooLargeError:
+                # The headers are already on the wire; closing the upstream
+                # response (below) aborts the oversized stream instead of
+                # forwarding more bytes.
+                return
         finally:
             with contextlib.suppress(OSError):
                 response.close()
@@ -469,6 +498,12 @@ def start_prep_proxy(target_base: str, prep: Mapping[str, Any]) -> Tuple[str, st
                     or _secret_query_key(key)
                     or _secret_query_key(decoded_key)
                 ):
+                    continue
+                if _redaction._redact_value_text(
+                    key,
+                    _secret_query_key,
+                    _redaction._authorization_key,
+                ) != key:
                     continue
                 kept.append(
                     (

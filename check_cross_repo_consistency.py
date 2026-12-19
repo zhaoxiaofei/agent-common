@@ -325,7 +325,7 @@ _OPAQUE_TEXT_SCHEME = re.compile(
 
 
 def _redacted_text(text: str) -> str:
-    """Redact credential-bearing URLs embedded in free-form probe output."""
+    """Redact credential-bearing URLs and assignments in free-form probe output."""
     def _replace(match: "re.Match[str]") -> str:
         raw = match.group(0)
         if _OPAQUE_TEXT_SCHEME.match(raw):
@@ -339,7 +339,17 @@ def _redacted_text(text: str) -> str:
             pass
         return str(_redacted(raw))
 
-    return _URL_PATTERN.sub(_replace, text)
+    redacted = _URL_PATTERN.sub(_replace, text)
+    try:
+        from agent_common import redaction as _redaction
+        from agent_common.model_runtime import _credential_key
+
+        redacted = _redaction._redact_value_text(
+            redacted, _credential_key, _redaction._authorization_key
+        )
+    except Exception:  # pragma: no cover - fallback keeps URL redaction
+        pass
+    return redacted
 
 
 def main() -> int:

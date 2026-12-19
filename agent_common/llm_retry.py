@@ -74,6 +74,71 @@ PROXY_RESPONSE_HEADERS = frozenset({"server", "date", "content-length"})
 #: chat-completions prompt while staying far below the machine's memory.
 MAX_REQUEST_BODY_BYTES = 32 << 20
 
+#: An upstream response or error body larger than this is refused instead of
+#: being buffered without a bound in the loopback proxies.  Same order of
+#: magnitude as the request bound and well above a normal completion body.
+MAX_RESPONSE_BODY_BYTES = 32 << 20
+
+
+class ResponseBodyTooLargeError(Exception):
+    """An upstream response/error body exceeded ``MAX_RESPONSE_BODY_BYTES``."""
+
+
+def _declared_response_length(response: Any) -> Optional[int]:
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Content-Length")
+    except AttributeError:
+        return None
+    if raw in (None, ""):
+        return None
+    try:
+        length = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return length if length >= 0 else None
+
+
+def _read_bounded_body(
+    response: Any, limit: int = MAX_RESPONSE_BODY_BYTES
+) -> bytes:
+    """Read a response body with a hard size bound and truncation check."""
+    declared = _declared_response_length(response)
+    if declared is not None and declared > limit:
+        raise ResponseBodyTooLargeError(
+            "upstream response body is larger than %d bytes" % limit
+        )
+    read_chunk = getattr(response, "read", None)
+    if read_chunk is None:
+        return b""
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        remaining = limit + 1 - total
+        if remaining <= 0:
+            raise ResponseBodyTooLargeError(
+                "upstream response body is larger than %d bytes" % limit
+            )
+        request_size = min(65536, remaining)
+        try:
+            chunk = read_chunk(request_size)
+        except TypeError:
+            chunk = read_chunk()
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > limit:
+            raise ResponseBodyTooLargeError(
+                "upstream response body is larger than %d bytes" % limit
+            )
+    body = b"".join(chunks)
+    if declared is not None and total < declared:
+        raise http.client.IncompleteRead(body, declared - total)
+    return body
+
 
 def _connection_tokens(values: Iterable[Any]) -> set:
     """Header names the Connection header declares hop-by-hop (RFC 7230 6.1)."""
@@ -189,14 +254,25 @@ def _forwardable_response_headers(
     ]
 
 
-def _relay_response_body(response: Any, write: Callable[[bytes], None]) -> None:
+def _relay_response_body(
+    response: Any,
+    write: Callable[[bytes], None],
+    *,
+    limit: int = MAX_RESPONSE_BODY_BYTES,
+) -> None:
     """Stream an upstream body to ``write`` until EOF, swallowing a broken pipe."""
     read_chunk = getattr(response, "read1", response.read)
+    total = 0
     try:
         while True:
             chunk = read_chunk(65536)
             if not chunk:
                 break
+            total += len(chunk)
+            if total > limit:
+                raise ResponseBodyTooLargeError(
+                    "upstream response body is larger than %d bytes" % limit
+                )
             write(chunk)
     except (OSError, ValueError, http.client.HTTPException):
         # The response headers are already on the wire; close the truncated
@@ -249,8 +325,18 @@ def _copy(value: Any) -> Any:
     return json.loads(json.dumps(value))
 
 
+#: Delay values beyond this cannot be converted to milliseconds/products in a
+#: float safely; realistic retry policies are far below it.
+_MAX_POLICY_DELAY_SECONDS = 1e12
+_MAX_POLICY_RETRIES = 1_000_000
+
+
 def _merge_policy(document: Mapping[str, Any]) -> Dict[str, Any]:
     """Validate a policy document and fill absent fields from the defaults."""
+    if "schema_version" in document:
+        version = document.get("schema_version")
+        if type(version) is not int or version != 1:
+            raise ValueError("unsupported schema_version %r" % (version,))
     policy = _copy(DEFAULT_POLICY)
     for section in ("retry", "dots", "compaction"):
         incoming = document.get(section)
@@ -284,6 +370,10 @@ def _merge_policy(document: Mapping[str, Any]) -> Dict[str, Any]:
             % (retry["max_retries"],)
         )
     retry["max_retries"] = int(retry["max_retries"])
+    if retry["max_retries"] > _MAX_POLICY_RETRIES:
+        raise ValueError(
+            "retry.max_retries is too large: %d" % retry["max_retries"]
+        )
     # ``or []`` treated a present-but-empty mapping/string as absent before
     # the type check, so ``{}`` or ``""`` loaded "successfully" and disabled
     # every retry.  Absent (or null, which the merge drops) keeps the
@@ -323,6 +413,15 @@ def _merge_policy(document: Mapping[str, Any]) -> Dict[str, Any]:
             # NaN comparisons are always false, so a NaN bound used to pass every
             # ``<``/``<=`` check and produce nonsense delays (or a hot retry loop).
             raise ValueError("retry.%s must be finite" % key)
+    for key in (
+        "initial_delay_seconds",
+        "max_delay_seconds",
+        "retry_after_cap_seconds",
+    ):
+        if retry[key] > _MAX_POLICY_DELAY_SECONDS:
+            raise ValueError(
+                "retry.%s is too large: %r" % (key, retry[key])
+            )
     if retry["initial_delay_seconds"] <= 0:
         raise ValueError("retry.initial_delay_seconds must be positive")
     if retry["multiplier"] <= 0:
@@ -770,7 +869,14 @@ class _RetryProxyHandler(http.server.BaseHTTPRequestHandler):
                 last_status = status
                 last_headers = headers
                 try:
-                    last_body = response.read()
+                    last_body = _read_bounded_body(response)
+                except ResponseBodyTooLargeError as exc:
+                    proxy.log(
+                        "%s: upstream %s error body too large after HTTP %d: %s"
+                        % (proxy.name, method, status, exc)
+                    )
+                    self._send_error(502, str(exc))
+                    return
                 except (OSError, http.client.HTTPException) as exc:
                     # A truncated or stalled 5xx error body is exactly the
                     # failure class the proxy exists for: retry it instead of
@@ -838,7 +944,10 @@ class _RetryProxyHandler(http.server.BaseHTTPRequestHandler):
         # the caller as a normal 200; an IncompleteRead must become a typed
         # error instead, and only a known-complete body may be sent.
         try:
-            body = response.read()
+            body = _read_bounded_body(response)
+        except ResponseBodyTooLargeError as exc:
+            self._send_error(502, str(exc))
+            return
         except (OSError, http.client.HTTPException) as exc:
             self._send_error(
                 502, "upstream response body was truncated: %s" % (exc,)
@@ -958,6 +1067,10 @@ def _query_carries_credential(query: str) -> bool:
         if decoded_key is None or decoded_value is None:
             return True
         if _credential_query_key(key) or _credential_query_key(decoded_key):
+            return True
+        if decoded_key and _redaction._redact_value_text(
+            decoded_key, _credential_query_key, _redaction._authorization_key
+        ) != decoded_key:
             return True
         if value and _redaction._redact_value_text(
             value, _credential_query_key, _redaction._authorization_key
@@ -1324,6 +1437,7 @@ def compaction_basic_yaml(
     dots = document["dots"]
     compaction = document["compaction"]
     safe_model = _redacted_model_text(model)
+    safe_compaction_provider = _redacted_model_text(dots["compaction_provider"])
     return (
         "%s- id: compaction-basic\n"
         "%s  config:\n"
@@ -1336,7 +1450,7 @@ def compaction_basic_yaml(
             indent,
             indent,
             indent,
-            _yaml_scalar(dots["compaction_provider"]),
+            _yaml_scalar(safe_compaction_provider),
             indent,
             json.dumps(safe_model),
             indent,
@@ -1459,6 +1573,10 @@ def _overlay_base_url(value: Any) -> str:
                 or _credential_query_key(decoded_key)
             ):
                 continue
+            if _redaction._redact_value_text(
+                key, _credential_query_key, _redaction._authorization_key
+            ) != key:
+                continue
             kept.append(
                 (
                     key,
@@ -1526,6 +1644,25 @@ def dots_dsh_overlay(
     dots = document["dots"]
     compaction = document["compaction"]
     model = _redacted_model_text(model)
+    provider_text = _redacted_model_text(provider)
+    compaction_provider_text = _redacted_model_text(
+        dots["compaction_provider"]
+    )
+    if provider_text == compaction_provider_text:
+        raise ValueError(
+            "provider %r must differ from the compaction provider %r"
+            % (provider_text, compaction_provider_text)
+        )
+    regular_api_key_env_text = _redacted_model_text(
+        regular_api_key_env
+        or dots.get("regular_api_key_env", "DOTS_API_KEY")
+    )
+    compaction_api_key_env_text = _redacted_model_text(
+        dots["compaction_api_key_env"]
+    )
+    compaction_provider_label_text = _redacted_model_text(
+        dots.get("compaction_provider_label", "Dots compaction")
+    )
     # Validate the capacities: bool/float/string values were coerced/truncated
     # by int() (``True`` became 1, ``10.9`` became 10); the catalog contract
     # requires exact integers, and 0/negative values are rejected too.
@@ -1585,13 +1722,10 @@ def dots_dsh_overlay(
         "- id: llm-pi-ai",
         "  config:",
         "    providers:",
-        "      %s:" % _yaml_scalar(provider),
+        "      %s:" % _yaml_scalar(provider_text),
         "        displayName: %s" % json.dumps("Dots API (%s)" % model),
         "        apiKeyEnv: %s"
-        % _yaml_scalar(
-            regular_api_key_env
-            or dots.get("regular_api_key_env", "DOTS_API_KEY")
-        ),
+        % _yaml_scalar(regular_api_key_env_text),
         "        api: openai-completions",
         "        baseURL: %s" % json.dumps(base_url),
         "        models:",
@@ -1614,10 +1748,10 @@ def dots_dsh_overlay(
     ]
     lines.extend(retry_policy_yaml(document, "        ").rstrip("\n").splitlines())
     lines += [
-        "      %s:" % _yaml_scalar(dots["compaction_provider"]),
+        "      %s:" % _yaml_scalar(compaction_provider_text),
         "        displayName: %s"
-        % json.dumps(dots.get("compaction_provider_label", "Dots compaction")),
-        "        apiKeyEnv: %s" % _yaml_scalar(dots["compaction_api_key_env"]),
+        % json.dumps(compaction_provider_label_text),
+        "        apiKeyEnv: %s" % _yaml_scalar(compaction_api_key_env_text),
         "        api: openai-completions",
         "        baseURL: %s" % json.dumps(compaction_base),
         "        streamIdleTimeoutMs: %d" % idle,
@@ -1640,7 +1774,7 @@ def dots_dsh_overlay(
     lines += [
         "- id: agent-default-model",
         "  config:",
-        "    provider: %s" % _yaml_scalar(provider),
+        "    provider: %s" % _yaml_scalar(provider_text),
         "    model: %s" % json.dumps(model),
     ]
     if thinking:

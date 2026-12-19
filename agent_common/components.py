@@ -152,18 +152,22 @@ def _repos(root: Path) -> List[str]:
 
 
 
-def _status_excluding_manifest(checkout: Path) -> str:
+def _status_excluding_manifest(
+    checkout: Path, *, exclude_manifest: bool = True
+) -> str:
     """``git status --porcelain`` without the manifest itself.
 
     The manifest is the record of this copy, not a change to it: counting it as
     dirty made every checkout that carries one permanently dirty (and made the
-    first ``manifest_problems`` run after a write report a mismatch).
+    first ``manifest_problems`` run after a write report a mismatch).  Only the
+    copy root's own manifest is excluded; a tracked ``repo-commits.json`` in a
+    submodule is ordinary repository content.
     """
     lines = []
     for line in _git(checkout, "status", "--porcelain").splitlines():
         # Exclude only the top-level manifest itself; a tracked nested
         # ``sub/repo-commits.json`` is ordinary repository content.
-        if line[3:].strip() == MANIFEST_NAME:
+        if exclude_manifest and line[3:].strip() == MANIFEST_NAME:
             continue
         lines.append(line)
     return "\n".join(lines)
@@ -232,7 +236,11 @@ def collect_components(root: Path) -> List[Dict[str, Any]]:
             )
             continue
         commit = _git(checkout, "rev-parse", "HEAD").strip()
-        dirty = bool(_status_excluding_manifest(checkout))
+        dirty = bool(
+            _status_excluding_manifest(
+                checkout, exclude_manifest=(path == ".")
+            )
+        )
         rows.append({"path": path, "commit": commit, "dirty": dirty})
     return rows
 

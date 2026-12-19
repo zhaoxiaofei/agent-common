@@ -235,24 +235,29 @@ def load_durations(path: Path) -> Dict[str, float]:
     out: Dict[str, float] = {}
     if isinstance(doc, dict):
         for name, samples in doc.items():
-            if isinstance(samples, list):
-                vals = []
-                for value in samples:
-                    if isinstance(value, bool) or not isinstance(
-                        value, (int, float)
-                    ):
-                        continue
-                    try:
-                        number = float(value)
-                    except (OverflowError, ValueError):
-                        # A 400-digit JSON integer is a corrupt sample, not a
-                        # reason to abort the run the docstring protects.
-                        continue
-                    if not math.isfinite(number) or number < 0:
-                        continue
-                    vals.append(number)
-                if vals:
-                    out[str(name)] = median_of(vals)
+            if not isinstance(samples, list):
+                continue
+            vals = []
+            valid = True
+            for value in samples:
+                if isinstance(value, bool) or not isinstance(
+                    value, (int, float)
+                ):
+                    valid = False
+                    break
+                try:
+                    number = float(value)
+                except (OverflowError, ValueError):
+                    # A 400-digit JSON integer is a corrupt sample, not a
+                    # reason to abort the run the docstring protects.
+                    valid = False
+                    break
+                if not math.isfinite(number) or number < 0:
+                    valid = False
+                    break
+                vals.append(number)
+            if valid and vals:
+                out[str(name)] = median_of(vals)
     return out
 
 
@@ -334,7 +339,9 @@ def save_durations(path: Path, measured: Dict[str, Optional[float]],
                 if math.isfinite(numeric) and numeric >= 0:
                     cleaned.append(value)
             if cleaned:
-                cleaned_doc[name] = cleaned
+                # The documented window applies to every task entry, not only
+                # the ones measured in this run.
+                cleaned_doc[name] = cleaned[-samples:]
         doc = cleaned_doc
         tmp = None
         try:

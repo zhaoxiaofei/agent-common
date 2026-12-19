@@ -1306,6 +1306,24 @@ class AgentSelection:
         # as a URL must not smuggle userinfo/query credentials into the record.
         record_model_name = _redacted_endpoint_text(self.model_name)
         record_id = _redacted_endpoint_text(self.effective_model_id(raw_model))
+        if (
+            not raw_model
+            and self.model is not None
+            and not self.is_default
+            and not self.is_endpoint
+        ):
+            # Provider model environment overrides (PAPER_QWEN_MODEL,
+            # PAPER_DOTS_MODEL) are what the patch/argv/env builders emit; the
+            # record must name the same effective id.
+            try:
+                _record_settings = _provider_family_settings(self)
+            except ConfigError:
+                _record_settings = {}
+            _effective_override = _redacted_endpoint_text(
+                _record_settings.get("model")
+            )
+            if _effective_override:
+                record_id = _effective_override
         endpoint_value = (
             str(record_model)
             if self.is_endpoint and record_model is not None
@@ -2294,13 +2312,12 @@ def selection_env(
     settings = _provider_family_settings(effective)
     family = settings["family"]
     if family == "endpoint":
-        # The caller named the variable the generated patch reads.  A real key
-        # may already live only in that variable (``OTHER_KEY=K``), so read it
-        # before falling back to the local-route dummy; overwriting it with
-        # "dummy" silently dropped the credential.
-        key = settings["api_key"]
-        if not key and endpoint_api_key_env:
-            key = _env(endpoint_api_key_env)
+        # Resolve the live request key with the same documented precedence the
+        # /models probe uses, so a URL credential cannot override a key the
+        # caller explicitly named in ``endpoint_api_key_env``.
+        key = _endpoint_request_key(
+            effective, endpoint_api_key_env=endpoint_api_key_env
+        )
         env[endpoint_api_key_env or AGENT_MODEL_API_KEY_ENV] = key or "dummy"
     elif family == "deepseek":
         if settings["api_key"]:
@@ -2529,6 +2546,10 @@ def _non_secret_query(url: Any) -> str:
             or _secret_query_key(decoded_key)
         ):
             continue
+        if _redaction._redact_value_text(
+            key, _credential_key, _redaction._authorization_key
+        ) != key:
+            continue
         kept.append(
             (
                 key,
@@ -2602,6 +2623,41 @@ def _normalized_route_base_url(value: Any) -> str:
     return normalized + ("?" + query if query else "")
 
 
+def _validate_capacity_overrides(
+    context_window_override: Optional[int],
+    max_tokens_override: Optional[int],
+) -> None:
+    """Validate capacity overrides before any route-specific builder runs."""
+    if (
+        context_window_override is not None
+        and type(context_window_override) is not int
+    ):
+        raise ConfigError("the context window override must be an integer")
+    if (
+        max_tokens_override is not None
+        and type(max_tokens_override) is not int
+    ):
+        raise ConfigError("the max tokens override must be an integer")
+    if context_window_override is not None and context_window_override <= 0:
+        raise ConfigError(
+            "the context window must be positive, not %d"
+            % context_window_override
+        )
+    if max_tokens_override is not None and max_tokens_override <= 0:
+        raise ConfigError(
+            "max tokens must be positive, not %d" % max_tokens_override
+        )
+    if (
+        context_window_override is not None
+        and max_tokens_override is not None
+        and max_tokens_override >= context_window_override
+    ):
+        raise ConfigError(
+            "max tokens %d must be below the context window %d"
+            % (max_tokens_override, context_window_override)
+        )
+
+
 def dsh_patch_text(
     selection: AgentSelection,
     *,
@@ -2638,6 +2694,9 @@ def dsh_patch_text(
     if raw_model and normalize_agent_model(str(raw_model)) == MODEL_DEFAULT:
         # ``--model default`` is the sentinel, not a provider model id.
         raw_model = None
+    _validate_capacity_overrides(
+        context_window_override, max_tokens_override
+    )
     if (selection.model is None or selection.is_default) and not raw_model:
         # The CLI owns the model; the harness profile's own entry selects it.
         return ""
@@ -2745,7 +2804,13 @@ def dsh_patch_text(
             DEFAULT_ENDPOINT_CONTEXT,
             DEFAULT_ENDPOINT_MAX_TOKENS,
         )
-        provider = provider_override or "endpoint"
+        provider = _redacted_endpoint_text(provider_override or "endpoint") or "endpoint"
+        safe_endpoint_key_env = (
+            _redacted_endpoint_text(
+                endpoint_api_key_env or AGENT_MODEL_API_KEY_ENV
+            )
+            or AGENT_MODEL_API_KEY_ENV
+        )
         # A custom endpoint has no catalog default, so without an operator
         # override the patch keeps effort selection off.  An explicit override
         # (argument or environment) is passed through (the endpoint's harness
@@ -2809,7 +2874,7 @@ def dsh_patch_text(
             )
             % (
                 _yaml_scalar(provider),
-                _yaml_scalar(endpoint_api_key_env or AGENT_MODEL_API_KEY_ENV),
+                _yaml_scalar(safe_endpoint_key_env),
                 json.dumps(base_url),
                 json.dumps(model_name),
                 json.dumps(model_name),
@@ -2825,7 +2890,16 @@ def dsh_patch_text(
         model = _redacted_endpoint_text(raw_model) or _redacted_endpoint_text(
             settings["model"]
         )
-        provider = provider_override or settings.get("provider") or "qwen"
+        provider = (
+            _redacted_endpoint_text(
+                provider_override or settings.get("provider") or "qwen"
+            )
+            or "qwen"
+        )
+        safe_qwen_key_env = (
+            _redacted_endpoint_text(settings["api_key_env"])
+            or settings["api_key_env"]
+        )
         base_url = _normalized_patch_base_url(
             base_url_override or settings["base_url"]
         )
@@ -2868,7 +2942,7 @@ def dsh_patch_text(
             % (
                 _yaml_scalar(provider),
                 json.dumps("Qwen vLLM (%s)" % model),
-                _yaml_scalar(settings["api_key_env"]),
+                _yaml_scalar(safe_qwen_key_env),
                 json.dumps(base_url),
                 json.dumps(model),
                 context_window,
@@ -2955,9 +3029,11 @@ def dsh_patch_text(
             "    reasoningEffort: %s\n"
             % (
                 json.dumps(
-                    provider_override
-                    or settings.get("provider")
-                    or "deepseek-official"
+                    _redacted_endpoint_text(
+                        provider_override
+                        or settings.get("provider")
+                        or "deepseek-official"
+                    )
                 ),
                 json.dumps(model),
                 json.dumps(effort),
@@ -2972,7 +3048,7 @@ def dsh_patch_text(
         "claude": "anthropic",
         "deepseek": "deepseek-official",
     }.get(family, "deepseek-official")
-    provider = (
+    provider = _redacted_endpoint_text(
         provider_override
         or info.get("dsh_provider")
         or family_provider
@@ -3067,10 +3143,13 @@ def codex_provider_args(
         raise ConfigError("a Claude model cannot run on gpt-codex; use claude-code")
     # The argv is world-readable, so a credential-bearing URL must never be
     # emitted verbatim; the DSH route already redacts the same raw_model.
+    # Provider model environment overrides live in ``settings["model"]`` and
+    # win over the catalog id, matching dsh_patch_text/claude_environment.
     model = (
         _redacted_endpoint_text(raw_model)
+        or _redacted_endpoint_text(settings.get("model"))
         or selection.effective_model_id()
-        or settings["model"]
+        or ""
     )
     if family == "endpoint":
         raise ConfigError(
@@ -3091,6 +3170,13 @@ def codex_provider_args(
             )
         return [item for pair in (["-c", value] for value in values) for item in pair]
     if family == "deepseek":
+        deepseek_context, _deepseek_max = _resolve_token_capacities(
+            settings,
+            None,
+            None,
+            DEEPSEEK_CONTEXT_WINDOW,
+            DEEPSEEK_MAX_TOKENS,
+        )
         values = [
             _codex_config("model_provider", "deepseek"),
             _codex_config("model", model),
@@ -3107,7 +3193,7 @@ def codex_provider_args(
             _codex_config("web_search", "disabled"),
             _codex_config(
                 "model_context_window",
-                int(settings["context_window"] or DEEPSEEK_CONTEXT_WINDOW),
+                deepseek_context,
             ),
             _codex_config(
                 "model_reasoning_effort",
@@ -3116,6 +3202,13 @@ def codex_provider_args(
         ]
         return [item for pair in (["-c", value] for value in values) for item in pair]
     if family == "qwen":
+        qwen_context, _qwen_max = _resolve_token_capacities(
+            settings,
+            None,
+            None,
+            QWEN_CONTEXT_WINDOW,
+            QWEN_MAX_TOKENS,
+        )
         values = [
             _codex_config("model_provider", "qwen"),
             _codex_config("model", model),
@@ -3133,7 +3226,7 @@ def codex_provider_args(
             _codex_config("web_search", "disabled"),
             _codex_config(
                 "model_context_window",
-                int(settings["context_window"] or QWEN_CONTEXT_WINDOW),
+                qwen_context,
             ),
             _codex_config(
                 "model_reasoning_effort",
@@ -3142,6 +3235,13 @@ def codex_provider_args(
         ]
         return [item for pair in (["-c", value] for value in values) for item in pair]
     if family == "dots":
+        dots_context, _dots_max = _resolve_token_capacities(
+            settings,
+            None,
+            None,
+            DOTS_CONTEXT_WINDOW,
+            DOTS_MAX_TOKENS,
+        )
         values = [
             _codex_config("model_provider", "dots"),
             _codex_config("model", model),
@@ -3155,7 +3255,7 @@ def codex_provider_args(
             _codex_config("web_search", "disabled"),
             _codex_config(
                 "model_context_window",
-                int(settings["context_window"] or DOTS_CONTEXT_WINDOW),
+                dots_context,
             ),
             _codex_config(
                 "model_reasoning_effort",
@@ -3525,14 +3625,24 @@ def redact_prep_object(
             # field (``{"name": "Authorization", "value": "Bearer ..."}``);
             # the ``value`` key itself does not look like a credential, so
             # it used to be printed verbatim.
-            header_name = value.get("name")
-            if "value" in value and header_name is not None and _credential_key(
+            entries = [
+                (key, _prep_key_text(key), item)
+                for key, item in value.items()
+            ]
+            header_name = None
+            has_value = False
+            for _key, key_text, item in entries:
+                lowered = str(key_text).strip().lower()
+                if lowered == "name":
+                    header_name = item
+                elif lowered == "value":
+                    has_value = True
+            if has_value and header_name is not None and _credential_key(
                 header_name
             ):
                 pair = {}
-                for key, item in value.items():
-                    key_text = _prep_key_text(key)
-                    if str(key).lower() == "value":
+                for _key, key_text, item in entries:
+                    if str(key_text).strip().lower() == "value":
                         pair[key_text] = "[REDACTED]"
                     else:
                         pair[key_text] = redact_prep_object(
@@ -3540,8 +3650,7 @@ def redact_prep_object(
                         )
                 return pair
             result = {}
-            for key, item in value.items():
-                key_text = _prep_key_text(key)
+            for key, key_text, item in entries:
                 if _credential_key(key):
                     # A secret-named key masks its whole value, whatever its
                     # type: a list/dict under `api_key` used to lose the key

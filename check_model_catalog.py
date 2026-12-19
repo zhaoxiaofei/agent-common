@@ -189,7 +189,23 @@ def _runtime_catalog_problems() -> list:
     global_models = getattr(model_runtime, "AGENT_MODELS", None)
     if not isinstance(global_models, dict) or not global_models:
         return ["the shared runtime loaded an empty AGENT_MODELS table"]
-    return []
+    runtime_ids = {
+        str(entry.get("id"))
+        for entry in global_models.values()
+        if isinstance(entry, dict) and entry.get("id")
+    }
+    problems = []
+    for model_id in sorted(EXPECTED_MODEL_IDS - runtime_ids):
+        problems.append(
+            "the shared runtime AGENT_MODELS table is missing model id %s"
+            % model_id
+        )
+    for model_id in sorted(runtime_ids - EXPECTED_MODEL_IDS):
+        problems.append(
+            "the shared runtime AGENT_MODELS table has unexpected model id %s"
+            % model_id
+        )
+    return problems
 
 
 def main() -> int:

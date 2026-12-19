@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import datetime as _dt
+import hashlib
 import json
 import math
 import os
@@ -841,6 +842,19 @@ class Diagnostic:
         )
         object.__setattr__(self, "message", _one_line(self.message))
 
+    def __repr__(self) -> str:
+        """The repr keeps message/context credential-free like the other forms."""
+        return (
+            "Diagnostic(tier=%r, code=%r, operation=%r, message=%r, context=%r)"
+            % (
+                self.tier,
+                self.code,
+                self.operation,
+                redact_text(self.message),
+                self.record_context(),
+            )
+        )
+
     @property
     def rank(self) -> int:
         """The numeric rank of this diagnostic's severity.
@@ -1099,6 +1113,22 @@ def new_run_id(prefix: str = "run") -> str:
     return "%s-%s-%s" % (prefix, stamp, uuid.uuid4().hex[:8])
 
 
+def _safe_identity_token(value: Any, prefix: str) -> str:
+    """A redaction-stable, collision-resistant identifier for one raw value.
+
+    Ordinary identifiers (run ids such as ``r1``, event ids such as
+    ``r1-0001``) are returned unchanged.  A value whose redaction would alter
+    it (a credential-bearing run id) is represented by a hash suffix so the
+    persistent id cannot collide with another raw value after redaction.
+    """
+    raw = _one_line(value)
+    safe = redact_text(_redact_url(raw)) or prefix
+    if safe == raw:
+        return safe
+    digest = hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:12]
+    return "%s-h%s" % (prefix, digest)
+
+
 def _single_path_component(value: Any, what: str) -> str:
     """Reject a run id/filename that would escape its journal directory."""
     text = str(value or "")
@@ -1110,8 +1140,10 @@ def _single_path_component(value: Any, what: str) -> str:
         or os.sep in text
         or (os.altsep is not None and os.altsep in text)
     ):
+        safe_value = redact_text(_one_line(value))
         raise RecoveryPolicyError(
-            "%s must be a single path component, got %r" % (what, value)
+            "%s must be a single path component, got %r"
+            % (what, safe_value)
         )
     return text
 
@@ -1243,6 +1275,7 @@ class RecoveryJournal:
         # Persisted manifests/filenames must stay credential-free even when a
         # caller puts a credential-shaped string into the run id.
         self._safe_run_id = redact_text(_one_line(self.run_id)) or "run"
+        self._run_token = _safe_identity_token(self.run_id, "run")
         self.filename = _single_path_component(filename, "filename")
         self.fallback_directory = (
             Path(fallback_directory) if fallback_directory is not None else None
@@ -1264,11 +1297,11 @@ class RecoveryJournal:
     def _fallback_events_path(self) -> Path:
         """The per-run fallback journal, scoped so runs cannot mix records."""
         return self.fallback_directory / ("%s-%s" % (
-            self._safe_run_id, self.filename
+            self._run_token, self.filename
         ))
 
     def _fallback_manifest_path(self) -> Path:
-        return self.fallback_directory / ("%s-run.json" % self._safe_run_id)
+        return self.fallback_directory / ("%s-run.json" % self._run_token)
 
     def start(self, metadata: Optional[Mapping[str, Any]] = None) -> bool:
         """Create the journal directory and write the in-progress manifest.
@@ -1375,7 +1408,12 @@ class RecoveryJournal:
                     known.add(event_id)
                     match = re.search(r"-(\d+)$", event_id)
                     if match:
-                        highest = max(highest, int(match.group(1)))
+                        try:
+                            highest = max(highest, int(match.group(1)))
+                        except (ValueError, OverflowError):
+                            # A malformed suffix (thousands of digits) is not a
+                            # sequence number; skip it instead of crashing.
+                            pass
         self._event_ids = known
         self._sequence = max(self._sequence, highest)
 
@@ -1384,7 +1422,10 @@ class RecoveryJournal:
         with self._lock:
             self._seed_sequence()
             self._sequence += 1
-            return "%s-%04d" % (self.run_id, self._sequence), self._sequence
+            return (
+                "%s-%04d" % (self._run_token, self._sequence),
+                self._sequence,
+            )
 
     def next_event_id(self) -> str:
         """Allocate the next stable event identifier for this run.
@@ -1405,11 +1446,17 @@ class RecoveryJournal:
         Counterexample: a failed write does not raise; it is retained in
         ``pending``, copied to the fallback, and reported via ``audit_errors``.
         """
-        payload = redact_value(dict(record))
+        raw_payload = dict(record)
+        raw_event_id = raw_payload.get("event_id")
+        payload = redact_value(raw_payload)
         if not isinstance(payload, dict):  # defensive: redact_value preserves mappings
             payload = dict(record)
         with self._lock:
             self._seed_sequence()
+            if raw_event_id not in (None, ""):
+                payload["event_id"] = _safe_identity_token(
+                    raw_event_id, "event"
+                )
             event_id = str(payload.get("event_id") or "")
             if not event_id:
                 # Give every appended record a stable identity: two identical
@@ -1791,7 +1838,8 @@ class MarkdownReport:
         """
         if not isinstance(run_id, str) or not _RUN_ID_RE.match(run_id):
             raise RecoveryPolicyError(
-                "run id %r is not a safe report section identifier" % (run_id,)
+                "run id %r is not a safe report section identifier"
+                % (redact_text(_one_line(run_id)),)
             )
         # Record prose is agent-authored.  An embedded managed-section marker
         # would split the next upsert and leave attacker-chosen text outside
@@ -1854,16 +1902,30 @@ class MarkdownReport:
                 if end_index == -1:
                     continue
                 section = text[start_index + len(start):end_index]
-                for marker in markers:
-                    if marker in section:
-                        text = (
-                            text[:start_index + len(start)]
-                            + section.replace(marker, replacement)
-                            + end
-                            + text[end_index + len(end):]
-                        )
-                        changed += 1
+                lines = section.splitlines(keepends=True)
+                status_index = None
+                for index, line in enumerate(lines):
+                    if line.strip().startswith("Status: "):
+                        status_index = index
                         break
+                if status_index is None:
+                    continue
+                status_line = lines[status_index]
+                if status_line.strip() not in markers:
+                    continue
+                ending = "\n" if status_line.endswith("\n") else ""
+                prefix = status_line[
+                    : len(status_line) - len(status_line.lstrip())
+                ]
+                lines[status_index] = prefix + replacement + ending
+                new_section = "".join(lines)
+                text = (
+                    text[:start_index + len(start)]
+                    + new_section
+                    + end
+                    + text[end_index + len(end):]
+                )
+                changed += 1
             if changed:
                 self._write(text)
             return changed
@@ -2103,7 +2165,10 @@ class RecoveryController:
             else:
                 self._sequence += 1
                 sequence = self._sequence
-                event_id = "%s-%04d" % (self.run_id, sequence)
+                event_id = "%s-%04d" % (
+                    _safe_identity_token(self.run_id, "run"),
+                    sequence,
+                )
             record = RecoveryRecord(
                 run_id=self.run_id,
                 event_id=event_id,

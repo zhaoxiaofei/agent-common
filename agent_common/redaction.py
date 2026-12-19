@@ -43,17 +43,66 @@ VOCABULARY_PATH = Path(__file__).with_name("credential_names.json")
 FAIL_CLOSED_NAMES = (
     "key",
     "apikey",
+    "apikeys",
+    "xapikey",
     "token",
+    "tokens",
+    "accesstoken",
+    "accesstokens",
+    "authtoken",
+    "authtokens",
+    "apitoken",
+    "apitokens",
     "secret",
+    "secrets",
+    "secretkey",
+    "secretkeys",
+    "privatekey",
+    "privatekeys",
+    "clientsecret",
+    "clientsecrets",
     "password",
+    "passwords",
     "passwd",
+    "passwds",
     "credential",
     "credentials",
     "authorization",
+    "authorizations",
+    "proxyauthorization",
+    "authorizationcode",
+    "authorizationcodes",
     "auth",
     "bearer",
+    "accesskey",
+    "accesskeys",
+    "accesskeyid",
+    "subscriptionkey",
     "signature",
+    "signatures",
+    "sig",
+    "sigs",
     "cookie",
+    "cookies",
+    "refreshtoken",
+    "refreshtokens",
+    "sessiontoken",
+    "sessiontokens",
+    "idtoken",
+    "idtokens",
+    "jwt",
+    "jwts",
+    "sas",
+    "sastoken",
+    "sastokens",
+    "ticket",
+    "tickets",
+    "xamzsignature",
+    "xamzcredential",
+    "xamzsecuritytoken",
+    "xgoogsignature",
+    "xgoogcredential",
+    "xgoogsecuritytoken",
 )
 
 #: Suffixes that mark a credential after ``_`` normalisation.
@@ -601,6 +650,10 @@ def _query_pair_carries_credential(
         return True
     if key_pred(key) or key_pred(decoded_key):
         return True
+    if decoded_key and _redact_value_text(
+        decoded_key, key_pred, auth_pred
+    ) != decoded_key:
+        return True
     if decoded_value and _redact_value_text(
         decoded_value, key_pred, auth_pred
     ) != decoded_value:
@@ -703,8 +756,6 @@ def _redact_path_and_extract(
             continue
         output.append(segment)
     joined = "/".join(output)
-    if leading and joined == "" and raw != "/":
-        joined = "/"
     return joined, secrets
 
 
@@ -759,12 +810,19 @@ def _redact_query_component(
     """
     if not component:
         return component
+    key_pred = _key_predicate(key_predicate)
+    auth_pred = _auth_predicate(auth_predicate)
     if not any(separator in component for separator in ("=", "&", ";")):
-        return component
+        # A component without a literal delimiter can still hide an encoded
+        # assignment (``api_key%3DSECRET``) or a URL with userinfo.
+        return _redact_value_text(
+            component, key_pred, auth_pred, _depth=_depth
+        )
     pairs = query_pairs(component)
     if not pairs:
-        return component
-    key_pred = _key_predicate(key_predicate)
+        return _redact_value_text(
+            component, key_pred, auth_pred, _depth=_depth
+        )
     rendered = []
     changed = False
     for key, value in pairs:
@@ -779,12 +837,17 @@ def _redact_query_component(
             rendered.append((key, "<redacted>"))
             changed = True
         else:
-            redacted_value = _redact_value_text(
-                value, key_pred, auth_predicate, _depth=_depth
+            redacted_key = _redact_value_text(
+                key, key_pred, auth_pred, _depth=_depth
             )
+            redacted_value = _redact_value_text(
+                value, key_pred, auth_pred, _depth=_depth
+            )
+            if redacted_key != key:
+                changed = True
             if redacted_value != value:
                 changed = True
-            rendered.append((key, redacted_value))
+            rendered.append((redacted_key, redacted_value))
     if not changed:
         # Nothing needed masking: keep the component's original spelling and
         # avoid repeatedly re-encoding nested non-secret URL query values.

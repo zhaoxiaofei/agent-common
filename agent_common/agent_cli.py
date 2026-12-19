@@ -49,7 +49,8 @@ def build_dsh_argv(
         argv.append("--json")
     if isinstance(extra_args, str):
         # ``Sequence[str]`` is also satisfied by a plain string, which used to
-        # be iterated into one argv element per character.
-        extra_args = (extra_args,)
+        # be iterated into one argv element per character.  An empty string is
+        # "no extra args", not an empty argv element.
+        extra_args = (extra_args,) if extra_args else ()
     argv += [str(item) for item in extra_args]
     return argv
