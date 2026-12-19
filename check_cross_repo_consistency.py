@@ -421,6 +421,17 @@ def main() -> int:
             for field in sorted(fields & set(observation)):
                 observed_value = observation[field]
                 expected = catalogue[model_id].get(field)
+                if field == "base_url" and isinstance(expected, str) and expected:
+                    # The runtime overlays catalog base URLs through
+                    # split_endpoint_credentials, so a credential-bearing catalog
+                    # entry is observed as its safe URL.  Compare against that
+                    # same sanitized expectation, not the raw JSON string.
+                    try:
+                        from agent_common.endpoint import split_endpoint_credentials
+
+                        expected = split_endpoint_credentials(expected)[0]
+                    except Exception:  # noqa: BLE001 - report the raw difference
+                        pass
                 if expected != observed_value:
                     # A drifted checkout can report a credential-bearing
                     # base_url; the checker used to print it verbatim three

@@ -331,9 +331,22 @@ _MAX_POLICY_DELAY_SECONDS = 1e12
 _MAX_POLICY_RETRIES = 1_000_000
 
 
-def _merge_policy(document: Mapping[str, Any]) -> Dict[str, Any]:
-    """Validate a policy document and fill absent fields from the defaults."""
-    if "schema_version" in document:
+def _merge_policy(
+    document: Mapping[str, Any], *, _require_schema: bool = True
+) -> Dict[str, Any]:
+    """Validate a policy document and fill absent fields from the defaults.
+
+    A full document (the one ``load_policy`` and the checkers accept) must
+    carry ``schema_version`` exactly equal to the integer 1.  Internal partial
+    merges for renderers/``RetrySchedule`` pass ``_require_schema=False`` so a
+    partial override mapping without schema metadata still merges, while any
+    present ``schema_version`` is still checked.
+    """
+    if _require_schema:
+        version = document.get("schema_version")
+        if type(version) is not int or version != 1:
+            raise ValueError("unsupported schema_version %r" % (version,))
+    elif "schema_version" in document:
         version = document.get("schema_version")
         if type(version) is not int or version != 1:
             raise ValueError("unsupported schema_version %r" % (version,))
@@ -571,6 +584,20 @@ class RetrySchedule:
             raise ValueError("the retry policy must be a mapping")
         else:
             document = dict(policy)
+            # A directly supplied mapping is a policy document too: reject an
+            # unsupported present schema_version and validate its dots and
+            # compaction sections even though the schedule only reads retry.
+            if "schema_version" in document:
+                version = document.get("schema_version")
+                if type(version) is not int or version != 1:
+                    raise ValueError("unsupported schema_version %r" % (version,))
+            _merge_policy(
+                {
+                    "schema_version": 1,
+                    "dots": document.get("dots"),
+                    "compaction": document.get("compaction"),
+                }
+            )
         retry = document.get("retry")
         if retry is None:
             retry = DEFAULT_POLICY["retry"]
@@ -615,7 +642,7 @@ class RetrySchedule:
                 else []
             ),
         }
-        retry = _merge_policy({"retry": base})["retry"]
+        retry = _merge_policy({"schema_version": 1, "retry": base})["retry"]
         self.initial_delay_seconds = float(retry["initial_delay_seconds"])
         self.multiplier = float(retry["multiplier"])
         self.max_delay_seconds = float(retry["max_delay_seconds"])
@@ -1358,7 +1385,9 @@ def retry_policy_yaml(policy: Optional[Mapping[str, Any]] = None, indent: str = 
         It returns YAML text, not a dict; do not pass it to a YAML merge function
         as structured data.
     """
-    document = _merge_policy(policy or load_policy())
+    document = _merge_policy(
+        load_policy() if policy is None else policy, _require_schema=False
+    )
     retry = document["retry"]
     codes = list(retry["retryable_error_codes"])
     lines = [
@@ -1405,7 +1434,11 @@ def dots_compaction(policy: Optional[Mapping[str, Any]] = None) -> Dict[str, Any
         ``DEFAULT_POLICY``; do not assume it contains only the keys the caller
         passed.
     """
-    return copy.deepcopy(_merge_policy(policy or load_policy())["dots"])
+    return copy.deepcopy(
+        _merge_policy(
+            load_policy() if policy is None else policy, _require_schema=False
+        )["dots"]
+    )
 
 
 def _redacted_model_text(model: Any) -> str:
@@ -1433,7 +1466,9 @@ def compaction_basic_yaml(
         An empty ``model`` emits an empty ``summarizationModel``; pass the real
         provider model id.
     """
-    document = _merge_policy(policy or load_policy())
+    document = _merge_policy(
+        load_policy() if policy is None else policy, _require_schema=False
+    )
     dots = document["dots"]
     compaction = document["compaction"]
     safe_model = _redacted_model_text(model)
@@ -1559,37 +1594,49 @@ def _overlay_base_url(value: Any) -> str:
         path = path[: -len("/chat/completions")].rstrip("/")
     # A gateway may require a non-secret query parameter; keep it (and drop
     # only credential-named values) so the generated baseURL stays routable.
+    query = ""
     try:
         kept = []
-        for key, value in urllib.parse.parse_qsl(
-            parsed.query.replace(";", "&"), keep_blank_values=True
-        ):
-            decoded_key = _redaction._decode_repeated(key)
-            decoded_value = _redaction._decode_repeated(value)
-            if (
-                decoded_key is None
-                or decoded_value is None
-                or _credential_query_key(key)
-                or _credential_query_key(decoded_key)
-            ):
+        for piece in re.split(r"[&;]", parsed.query):
+            if not piece:
                 continue
-            if _redaction._redact_value_text(
-                key, _credential_query_key, _redaction._authorization_key
-            ) != key:
-                continue
-            kept.append(
-                (
-                    key,
-                    _redaction._redact_value_text(
-                        value,
-                        _credential_query_key,
-                        _redaction._authorization_key,
-                    ),
-                )
+            pairs = urllib.parse.parse_qsl(
+                piece.replace(";", "&"), keep_blank_values=True
             )
+            if not pairs:
+                continue
+            for key, value in pairs:
+                decoded_key = _redaction._decode_repeated(key)
+                decoded_value = _redaction._decode_repeated(value)
+                if (
+                    decoded_key is None
+                    or decoded_value is None
+                    or _credential_query_key(key)
+                    or _credential_query_key(decoded_key)
+                ):
+                    continue
+                if _redaction._redact_value_text(
+                    key, _credential_query_key, _redaction._authorization_key
+                ) != key:
+                    continue
+                redacted_value = _redaction._redact_value_text(
+                    value,
+                    _credential_query_key,
+                    _redaction._authorization_key,
+                )
+                if redacted_value == value:
+                    # Preserve the caller's original query spelling (for
+                    # example ``?path=/``) when nothing was masked.
+                    kept.append(piece)
+                else:
+                    kept.append(
+                        urllib.parse.urlencode(
+                            [(key, redacted_value)], doseq=True
+                        )
+                    )
+        query = "&".join(kept) if kept else ""
     except ValueError:
-        kept = []
-    query = urllib.parse.urlencode(kept, doseq=True) if kept else ""
+        query = ""
     return urllib.parse.urlunsplit((parsed.scheme, netloc, path, query, ""))
 
 
@@ -1640,7 +1687,9 @@ def dots_dsh_overlay(
         ``reasoningEfforts: false``: summarization spends its budget on the
         summary, not on a reasoning trace.
     """
-    document = _merge_policy(policy or load_policy())
+    document = _merge_policy(
+        load_policy() if policy is None else policy, _require_schema=False
+    )
     dots = document["dots"]
     compaction = document["compaction"]
     model = _redacted_model_text(model)

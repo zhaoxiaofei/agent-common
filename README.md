@@ -204,9 +204,10 @@ the previous commit, and a gate that failed during every bump would be ignored.
 
 Byte identity between a checkout's submodule copy and this repository is
 guaranteed in normal operation by the pinned gitlink; the release-time
-`make sync-check` additionally hashes each submodule copy against the canonical
-files (`check_model_catalog.py --copies`, `check_llm_policy.py --copies`) to
-detect local drift or a mis-copy.
+`make sync-check` additionally hashes the shared data/policy files in each
+submodule copy against the canonical ones (`check_model_catalog.py --copies`
+compares `model_catalog.json`; `check_llm_policy.py --copies` compares
+`llm_policy.json` and `llm_retry.py`) to detect local drift or a mis-copy.
 
 ## Shared logic modules
 

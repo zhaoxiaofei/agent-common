@@ -29,8 +29,14 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import uuid
 from pathlib import Path
+
+try:  # POSIX advisory locking; the unique temp file still prevents races elsewhere.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 from typing import Any, Dict, List, Mapping, Optional
 
 from .errors import config_error
@@ -319,35 +325,58 @@ def write_manifest(
             "the component manifest belongs at the copy's top level, not inside the "
             "digest-covered %s/ asset directory" % asset_component
         )
-    if copy_id is None:
-        existing = read_manifest(root) or {}
-        copy_id = str(existing.get("copy_id") or "")
-    if not copy_id:
-        copy_id = uuid.uuid4().hex
-    # Extra metadata is merged first; the canonical identity fields are then
-    # assigned, so a caller-supplied ``copy_id``/``repos`` cannot replace the
-    # preserved copy identity or the computed component rows.
-    document: Dict[str, Any] = dict(extra) if extra else {}
-    document["copy_id"] = copy_id
-    document["generated_at"] = _now()
-    document["repos"] = [_manifest_row(row) for row in components]
     path = root / MANIFEST_NAME
-    temporary = path.with_name(path.name + ".tmp")
+    lock_fd = None
     try:
-        temporary.write_text(
-            json.dumps(document, indent=2, sort_keys=False) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(temporary, path)
-    finally:
-        # A failed os.replace (for example the destination is a directory)
-        # must not leave the temporary sibling in the copy root.
+        # Serialize the read-modify-write with an advisory lock on the root
+        # directory itself (flock works on a directory fd on POSIX), so no
+        # extra lock file dirties the copy root.
+        if fcntl is not None:
+            try:
+                lock_fd = os.open(os.fspath(root), os.O_RDONLY)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            except OSError:
+                if lock_fd is not None:
+                    os.close(lock_fd)
+                lock_fd = None
+        if copy_id is None:
+            existing = read_manifest(root) or {}
+            copy_id = str(existing.get("copy_id") or "")
+        if not copy_id:
+            copy_id = uuid.uuid4().hex
+        # Extra metadata is merged first; the canonical identity fields are then
+        # assigned, so a caller-supplied ``copy_id``/``repos`` cannot replace the
+        # preserved copy identity or the computed component rows.
+        document: Dict[str, Any] = dict(extra) if extra else {}
+        document["copy_id"] = copy_id
+        document["generated_at"] = _now()
+        document["repos"] = [_manifest_row(row) for row in components]
+        temporary = None
         try:
-            if temporary.exists():
-                temporary.unlink()
-        except OSError:
-            pass
-    return document
+            fd, temporary = tempfile.mkstemp(
+                prefix=path.name + ".", suffix=".tmp", dir=os.fspath(root)
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(document, indent=2, sort_keys=False) + "\n"
+                )
+            os.replace(temporary, path)
+        finally:
+            # A failed os.replace (for example the destination is a directory)
+            # must not leave the temporary sibling in the copy root.
+            if temporary is not None:
+                try:
+                    if os.path.exists(temporary):
+                        os.unlink(temporary)
+                except OSError:
+                    pass
+        return document
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
 
 def _manifest_row(row: Mapping[str, Any]) -> Dict[str, Any]:

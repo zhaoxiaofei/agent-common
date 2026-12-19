@@ -89,12 +89,12 @@ _PREP_OPENER = urllib.request.build_opener(
 
 
 def _copy_override(value: Any, active: set, depth: int) -> Any:
-    """Validate/copy a Mapping override with the cycle and depth guards.
+    """Validate/copy a Mapping/list override with the cycle and depth guards.
 
-    The old merge assigned a Mapping override directly when the base key was
-    absent, so a cyclic or too-deep object bypassed both guards.
+    The old merge assigned a Mapping/list override directly when the base key
+    was absent, so a cyclic or too-deep object bypassed both guards.
     """
-    if not isinstance(value, Mapping):
+    if not isinstance(value, (Mapping, list, tuple)):
         return value
     if depth > 64:
         raise config_error("the request preparation object is nested too deeply")
@@ -103,13 +103,13 @@ def _copy_override(value: Any, active: set, depth: int) -> Any:
         raise config_error("the request preparation object is cyclic")
     active.add(marker)
     try:
-        copied: Dict[str, Any] = {}
-        for key, item in value.items():
-            if isinstance(item, Mapping):
+        if isinstance(value, Mapping):
+            copied: Dict[str, Any] = {}
+            for key, item in value.items():
                 copied[key] = _copy_override(item, active, depth + 1)
-            else:
-                copied[key] = item
-        return copied
+            return copied
+        items = [_copy_override(item, active, depth + 1) for item in value]
+        return tuple(items) if isinstance(value, tuple) else items
     finally:
         active.discard(marker)
 
@@ -133,6 +133,8 @@ def _deep_merge(
                     _deep_merge(base[key], value, active, depth + 1)
                 else:
                     base[key] = _copy_override(value, active, depth + 1)
+            elif isinstance(value, (list, tuple)):
+                base[key] = _copy_override(value, active, depth + 1)
             else:
                 base[key] = value
     finally:
@@ -601,7 +603,16 @@ def compaction_proxy_target(
         return ""
     if settings.get("family") != "dots":
         return ""
-    return str(base_url_override or settings.get("base_url") or "")
+    raw = str(base_url_override or settings.get("base_url") or "")
+    if not raw:
+        return ""
+    try:
+        # Strip a ``/chat/completions`` suffix (and credential-free the URL)
+        # with the same normalizer every other route uses, so the loopback
+        # proxy does not duplicate the path on every forwarded request.
+        return _runtime()._normalized_patch_base_url(raw)
+    except Exception:
+        return raw
 
 
 def start_compaction_proxy(

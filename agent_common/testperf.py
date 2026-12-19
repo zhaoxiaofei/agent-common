@@ -194,11 +194,25 @@ def durations_path(namespace: str, env_var: str) -> Path:
     disposable copy -- yields a cache that never accumulates samples, because
     every run writes to a different file.
     """
+    text = str(namespace or "")
+    if (
+        not text
+        or text in (".", "..")
+        or "\x00" in text
+        or os.path.isabs(text)
+        or "/" in text
+        or "\\" in text
+        or os.sep in text
+        or (os.altsep is not None and os.altsep in text)
+    ):
+        raise ValueError(
+            "namespace must be a single path component, got %r" % (text,)
+        )
     explicit = os.environ.get(env_var)
     if explicit:
         return Path(explicit).expanduser()
     base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
-    return base / "paper-test-durations" / f"{namespace}.json"
+    return base / "paper-test-durations" / f"{text}.json"
 
 
 def median_of(values: Sequence[float]) -> float:

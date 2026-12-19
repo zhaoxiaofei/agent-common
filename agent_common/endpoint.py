@@ -42,6 +42,83 @@ def _textual_authority(text: str) -> str:
     """The authority-like component of an unparsable URL-shaped string."""
     return _redaction._textual_authority(text)
 
+_DIGITS_RE = re.compile(r"^[0-9]+$")
+
+
+def _authority_credential_reason(
+    authority: str, *, userinfo_hint: bool = False
+) -> str:
+    """Why an authority without parsed userinfo is credential-shaped, or ``""``."""
+    text = str(authority or "")
+    if not text:
+        return ""
+    if "@" in text:
+        return "userinfo"
+    if "=" in text:
+        key_part, _separator, _value_part = text.partition("=")
+        if _credential_key(key_part) or _authorization_key(key_part):
+            return "authority carries a credential"
+        redacted, found = _redaction._replace_assignments(
+            text, _credential_key, _authorization_key, collect=True
+        )
+        if found or redacted != text:
+            return "authority carries a credential"
+    if ":" in text and not text.startswith("["):
+        host_part, _separator, port_text = text.rpartition(":")
+        if (
+            host_part
+            and not _DIGITS_RE.match(port_text)
+            and (
+                userinfo_hint
+                or _credential_key(host_part)
+                or _authorization_key(host_part)
+            )
+        ):
+            return "userinfo"
+    return ""
+
+
+def _scrub_authority(
+    authority: str, *, extract: bool = False, userinfo_hint: bool = False
+) -> Tuple[str, List[str]]:
+    """Strip credential-shaped authority text and return extracted secrets."""
+    text = str(authority or "")
+    secrets: List[str] = []
+    if "@" in text:
+        userinfo, _at, text = text.rpartition("@")
+        if extract and userinfo:
+            user, separator, password = userinfo.partition(":")
+            secret = password if separator else userinfo
+            if secret:
+                secrets.append(urllib.parse.unquote(secret))
+    if "=" in text:
+        cleaned, found = _redaction._redact_path_and_extract(
+            "/" + text, _credential_key, _authorization_key
+        )
+        if cleaned != "/" + text:
+            if extract:
+                secrets.extend(item for item in found if item)
+            text = cleaned[1:] if cleaned.startswith("/") else cleaned
+    if ":" in text and not text.startswith("["):
+        host_part, _separator, port_text = text.rpartition(":")
+        if (
+            host_part
+            and not _DIGITS_RE.match(port_text)
+            and (
+                userinfo_hint
+                or _credential_key(host_part)
+                or _authorization_key(host_part)
+            )
+        ):
+            if extract:
+                user, separator, password = text.partition(":")
+                secret = password if separator else user
+                if secret:
+                    secrets.append(urllib.parse.unquote(secret))
+            text = ""
+    return text, secrets
+
+
 def _safe_endpoint_text(text: str) -> str:
     """Strip a URL-shaped string's authority userinfo, query and fragment.
 
@@ -52,7 +129,8 @@ def _safe_endpoint_text(text: str) -> str:
     finder also covers malformed ``http:///user:pw@host/v1`` and
     ``http:/user:pw@host/v1`` forms that ``urlsplit`` cannot represent.
     """
-    safe = str(text or "").split("#", 1)[0].split("?", 1)[0]
+    raw_text = str(text or "")
+    safe = raw_text.split("#", 1)[0].split("?", 1)[0]
     prefix = ""
     rest = safe
     if "://" in rest:
@@ -79,17 +157,15 @@ def _safe_endpoint_text(text: str) -> str:
             tail = segment.rsplit("@", 1)[-1] + next_separator + remainder
     if authority:
         # A scheme-less value has no authority/path boundary, so a root
-        # credential assignment such as ``api_key=SECRET`` sits in the first
-        # segment that looks like the authority.  Scrub it there too.
-        cleaned_authority, _ = _redaction._redact_path_and_extract(
-            "/" + authority, _credential_key, _authorization_key
+        # credential assignment such as ``api_key=SECRET`` or malformed
+        # userinfo sits in the first segment that looks like the authority.
+        # Preserve a legitimate host:port pair such as ``auth:8080``.
+        authority_had_at = "@" in authority
+        cleaned_authority, _ = _scrub_authority(
+            authority,
+            userinfo_hint="@" in raw_text and not authority_had_at,
         )
-        if cleaned_authority != "/" + authority:
-            authority = (
-                cleaned_authority[1:]
-                if cleaned_authority.startswith("/")
-                else cleaned_authority
-            )
+        authority = cleaned_authority
     # The path is part of the persisted patch/argv/record too: a credential
     # assignment such as ``/v1/api_key=SECRET`` must be scrubbed there as well.
     # Remove the credential segment (including percent-encoded spellings)
@@ -398,6 +474,15 @@ def split_endpoint_credentials(url: str) -> Tuple[str, str]:
         # decoded credential value.
         secret = urllib.parse.unquote(secret)
         netloc = host
+    cleaned_netloc, netloc_secrets = _scrub_authority(
+        netloc,
+        extract=True,
+        userinfo_hint="@" in text and "@" not in parsed.netloc,
+    )
+    if cleaned_netloc != netloc:
+        netloc = cleaned_netloc
+    if not secret and netloc_secrets:
+        secret = netloc_secrets[0]
     query_changed, query, secret = _split_query_component(
         parsed.query, secret
     )
@@ -447,6 +532,12 @@ def endpoint_credentials(url: str) -> str:
         return ""
     if parsed.username is not None or parsed.password is not None:
         return "userinfo"
+    authority_reason = _authority_credential_reason(
+        parsed.netloc,
+        userinfo_hint="@" in str(url or "") and "@" not in parsed.netloc,
+    )
+    if authority_reason:
+        return authority_reason
     # A malformed authority (``http:///user:pw@host/v1`` or
     # ``http:/user:pw@host/v1``) is not represented by ``urlsplit``, but it
     # still carries a credential that must be rejected/redacted.  Only consult
@@ -458,7 +549,7 @@ def endpoint_credentials(url: str) -> str:
         decoded_key = _redaction._decode_repeated(key)
         decoded_value = _redaction._decode_repeated(value)
         if decoded_key is None or decoded_value is None:
-            return "query parameter %r carries an unreadable credential" % key
+            return "query parameter carries an unreadable credential"
         if _credential_key(key) or _credential_key(decoded_key):
             return "query parameter %r" % (decoded_key or key)
         redacted_key = _redaction._redact_value_text(
@@ -477,7 +568,7 @@ def endpoint_credentials(url: str) -> str:
         decoded_key = _redaction._decode_repeated(key)
         decoded_value = _redaction._decode_repeated(value)
         if decoded_key is None or decoded_value is None:
-            return "fragment parameter %r carries an unreadable credential" % key
+            return "fragment parameter carries an unreadable credential"
         if _credential_key(key) or _credential_key(decoded_key):
             return "fragment parameter %r" % (decoded_key or key)
         redacted_key = _redaction._redact_value_text(
@@ -543,6 +634,9 @@ def redact_endpoint_url(url: str) -> str:
         # userinfo/query credentials; the textual fallback removes them.
         return _safe_endpoint_text(text)
     netloc = parsed.netloc.rsplit("@", 1)[-1]
+    netloc, _ = _scrub_authority(
+        netloc, userinfo_hint="@" in text and "@" not in parsed.netloc
+    )
     path = _redaction._redact_path_credentials(
         parsed.path, _credential_key, _authorization_key
     )
@@ -597,6 +691,16 @@ def endpoint_base(url: str) -> str:
         # to make the dedicated branch below unreachable.
         port = parsed.port
     except ValueError as exc:
+        if _authority_credential_reason(
+            parsed.netloc,
+            userinfo_hint="@" in text and "@" not in parsed.netloc,
+        ):
+            # The exception text quotes the port spelling, which for a
+            # malformed userinfo authority such as ``user:pw?@host`` is the
+            # password; keep the error credential-free.
+            raise config_error(
+                "--agent-model endpoint %r has an invalid port" % safe
+            ) from None
         raise config_error(
             "--agent-model endpoint %r has an invalid port: %s" % (safe, exc)
         ) from None
@@ -617,6 +721,9 @@ def endpoint_base(url: str) -> str:
     # makes DSH request "//chat/completions", so strip it after redaction too.
     path = path.rstrip("/")
     netloc = parsed.netloc.rsplit("@", 1)[-1]
+    netloc, _ = _scrub_authority(
+        netloc, userinfo_hint="@" in text and "@" not in parsed.netloc
+    )
     return urllib.parse.urlunsplit((parsed.scheme, netloc, path, "", ""))
 
 def endpoint_query_model(url: str) -> str:

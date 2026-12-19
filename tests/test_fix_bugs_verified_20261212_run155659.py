@@ -322,7 +322,9 @@ class PolicyCompactionTypeTests(unittest.TestCase):
         ):
             with self.subTest(key=key):
                 with self.assertRaises(ValueError):
-                    llm_retry._merge_policy({"compaction": {key: value}})
+                    llm_retry._merge_policy(
+                        {"schema_version": 1, "compaction": {key: value}}
+                    )
 
     def test_load_policy_falls_back_to_the_defaults(self):
         with tempfile.TemporaryDirectory() as directory:

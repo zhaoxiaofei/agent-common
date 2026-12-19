@@ -25,6 +25,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import re
 import sys
 import urllib.parse
 from pathlib import Path
@@ -64,6 +65,9 @@ ALLOWED_DEFAULT_LEVELS = frozenset(
 
 #: The evidence fields every served default must record.
 LEVEL_EVIDENCE_FIELDS = ("measured_at", "method", "observations", "counterevidence")
+
+#: An environment variable name (POSIX shell identifier shape).
+_ENV_KEY_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 #: GPT and Claude keep the model's own default: the generated configuration
 #: names no reasoning effort for them, so their entries must carry no level.
 MODEL_DEFAULT_IDS = (
@@ -135,6 +139,44 @@ def _redacted_url(value: object) -> object:
         return text
 
 
+def _safe_string(value: str) -> str:
+    safe = _redacted_url(value)
+    if not isinstance(safe, str):
+        safe = str(safe)
+    try:
+        from agent_common import recovery
+
+        safe = recovery.redact_text(safe)
+    except Exception:  # noqa: BLE001 - a checker reports, never crashes
+        pass
+    return safe
+
+
+def _safe_repr(value: object) -> str:
+    """A display repr for an untrusted catalog value with credentials masked."""
+    try:
+        if isinstance(value, str):
+            return repr(_safe_string(value))
+        if isinstance(value, list):
+            return "[%s]" % ", ".join(_safe_repr(item) for item in value)
+        if isinstance(value, tuple):
+            if len(value) == 1:
+                return "(%s,)" % _safe_repr(value[0])
+            return "(%s)" % ", ".join(_safe_repr(item) for item in value)
+        if isinstance(value, dict):
+            return "{%s}" % ", ".join(
+                "%s: %s" % (_safe_repr(key), _safe_repr(item))
+                for key, item in value.items()
+            )
+        if isinstance(value, (set, frozenset)):
+            return "{%s}" % ", ".join(_safe_repr(item) for item in value)
+        if isinstance(value, (bytes, bytearray)):
+            return repr(_safe_string(bytes(value).decode("utf-8", "replace")))
+    except Exception:  # noqa: BLE001 - a checker reports, never crashes
+        return "<unprintable>"
+    return repr(value)
+
+
 def _iso_date(value: object) -> bool:
     if not isinstance(value, str) or not value.strip():
         return False
@@ -148,27 +190,31 @@ def _iso_date(value: object) -> bool:
 def _level_evidence_problems(model_id: str, entry: dict) -> list:
     """Why a served default is not backed by a recorded measurement."""
     problems = []
+    safe_id = _safe_string(model_id)
     evidence = entry.get("default_reasoning_evidence")
     if not isinstance(evidence, dict):
         return [
-            "%s: default_reasoning_level %r has no default_reasoning_evidence "
+            "%s: default_reasoning_level %s has no default_reasoning_evidence "
             "object; a served default is a measurement, not a literal"
-            % (model_id, entry.get("default_reasoning_level"))
+            % (
+                safe_id,
+                _safe_repr(entry.get("default_reasoning_level")),
+            )
         ]
     for field in LEVEL_EVIDENCE_FIELDS:
         value = evidence.get(field)
         if not isinstance(value, str) or not value.strip():
             problems.append(
                 "%s: default_reasoning_evidence is missing a non-empty %r"
-                % (model_id, field)
+                % (safe_id, field)
             )
     measured_at = evidence.get("measured_at")
     if isinstance(measured_at, str) and measured_at.strip() and not _iso_date(
         measured_at
     ):
         problems.append(
-            "%s: default_reasoning_evidence measured_at %r is not a date"
-            % (model_id, measured_at)
+            "%s: default_reasoning_evidence measured_at %s is not a date"
+            % (safe_id, _safe_repr(measured_at))
         )
     return problems
 
@@ -198,12 +244,12 @@ def _runtime_catalog_problems() -> list:
     for model_id in sorted(EXPECTED_MODEL_IDS - runtime_ids):
         problems.append(
             "the shared runtime AGENT_MODELS table is missing model id %s"
-            % model_id
+            % _safe_string(model_id)
         )
     for model_id in sorted(runtime_ids - EXPECTED_MODEL_IDS):
         problems.append(
             "the shared runtime AGENT_MODELS table has unexpected model id %s"
-            % model_id
+            % _safe_string(model_id)
         )
     return problems
 
@@ -226,7 +272,7 @@ def main() -> int:
         return 1
     updated_at = document.get("updated_at")
     if not _iso_date(updated_at):
-        problems.append("bad updated_at %r" % (updated_at,))
+        problems.append("bad updated_at %s" % _safe_repr(updated_at))
     models = document.get("models", [])
     if not isinstance(models, list):
         print("FAIL canonical catalog models is not a list")
@@ -235,30 +281,41 @@ def main() -> int:
     # ``True == 1`` in Python, so an equality test alone accepted a boolean
     # schema_version as the integer 1.
     if type(schema_version) is not int or schema_version != 1:
-        problems.append("unsupported schema_version %r" % (schema_version,))
+        problems.append(
+            "unsupported schema_version %s" % _safe_repr(schema_version)
+        )
     seen = set()
     for entry in models:
         if not isinstance(entry, dict):
-            problems.append("catalog entry is not an object: %r" % (entry,))
+            problems.append(
+                "catalog entry is not an object: %s" % _safe_repr(entry)
+            )
             continue
         model_id = entry.get("id")
         if not isinstance(model_id, str) or not model_id:
-            problems.append("bad model id %r" % (model_id,))
+            problems.append("bad model id %s" % _safe_repr(model_id))
             continue
         if model_id in seen:
-            problems.append("duplicate model id %r" % (model_id,))
+            problems.append(
+                "duplicate model id %s" % _safe_repr(model_id)
+            )
             continue
         seen.add(model_id)
+        safe_id = _safe_string(model_id)
         context = entry.get("context_window")
         output = entry.get("max_tokens")
         if type(context) is not int or context <= 0:
-            problems.append("%s: bad context_window %r" % (model_id, context))
+            problems.append(
+                "%s: bad context_window %s" % (safe_id, _safe_repr(context))
+            )
         if type(output) is not int or output <= 0:
-            problems.append("%s: bad max_tokens %r" % (model_id, output))
+            problems.append(
+                "%s: bad max_tokens %s" % (safe_id, _safe_repr(output))
+            )
         elif type(context) is int and output >= context:
             problems.append(
                 "%s: max_tokens %d does not fit context_window %d"
-                % (model_id, output, context)
+                % (safe_id, output, context)
             )
         sources = entry.get("source")
         if (
@@ -266,38 +323,44 @@ def main() -> int:
             or not sources
             or not all(isinstance(item, str) and item.strip() for item in sources)
         ):
-            problems.append("%s: missing source provenance" % model_id)
+            problems.append("%s: missing source provenance" % safe_id)
         name = entry.get("name")
         if not isinstance(name, str) or not name.strip():
-            problems.append("%s: bad name %r" % (model_id, name))
+            problems.append("%s: bad name %s" % (safe_id, _safe_repr(name)))
         verified_at = entry.get("verified_at")
         if not verified_at:
-            problems.append("%s: missing verified_at" % model_id)
+            problems.append("%s: missing verified_at" % safe_id)
         elif not _iso_date(verified_at):
-            problems.append("%s: bad verified_at %r" % (model_id, verified_at))
+            problems.append(
+                "%s: bad verified_at %s" % (safe_id, _safe_repr(verified_at))
+            )
         # The runtime treats a missing chat_max_tokens as optional (and removes
         # it from the table); the checker used to require it, so a catalog the
         # runtime accepted was rejected here.
         chat = entry.get("chat_max_tokens")
         if chat is not None:
             if type(chat) is not int or chat <= 0:
-                problems.append("%s: bad chat_max_tokens %r" % (model_id, chat))
+                problems.append(
+                    "%s: bad chat_max_tokens %s" % (safe_id, _safe_repr(chat))
+                )
             elif type(context) is int and chat >= context:
                 problems.append(
                     "%s: chat_max_tokens %d does not fit context_window %d"
-                    % (model_id, chat, context)
+                    % (safe_id, chat, context)
                 )
             elif type(output) is int and chat < output:
                 problems.append(
                     "%s: chat_max_tokens %d is below max_tokens %d"
-                    % (model_id, chat, output)
+                    % (safe_id, chat, output)
                 )
         # The runtime rejects these at import; the checker used to report OK
         # and exit 0 for a catalog the runtime could not load.
         base_url = entry.get("base_url")
         if base_url is not None:
             if not isinstance(base_url, str) or not base_url.strip():
-                problems.append("%s: bad base_url %r" % (model_id, base_url))
+                problems.append(
+                    "%s: bad base_url %s" % (safe_id, _safe_repr(base_url))
+                )
             else:
                 try:
                     parsed = urllib.parse.urlsplit(base_url)
@@ -306,18 +369,18 @@ def main() -> int:
                 except ValueError as exc:
                     problems.append(
                         "%s: bad base_url %r (%s)"
-                        % (model_id, _redacted_url(base_url), exc)
+                        % (safe_id, _redacted_url(base_url), exc)
                     )
                 else:
                     if not host:
                         problems.append(
                             "%s: base_url has no host: %r"
-                            % (model_id, _redacted_url(base_url))
+                            % (safe_id, _redacted_url(base_url))
                         )
                     elif port is not None and not 0 < port <= 65535:
                         problems.append(
                             "%s: base_url has an invalid port: %r"
-                            % (model_id, _redacted_url(base_url))
+                            % (safe_id, _redacted_url(base_url))
                         )
         for field in ("api_key_env", "provider"):
             value = entry.get(field)
@@ -326,7 +389,19 @@ def main() -> int:
                 or not value.strip()
                 or value != value.strip()
             ):
-                problems.append("%s: bad %s %r" % (model_id, field, value))
+                problems.append(
+                    "%s: bad %s %s"
+                    % (safe_id, field, _safe_repr(value))
+                )
+            elif (
+                field == "api_key_env"
+                and isinstance(value, str)
+                and not _ENV_KEY_NAME_RE.match(value)
+            ):
+                problems.append(
+                    "%s: bad api_key_env %s"
+                    % (safe_id, _safe_repr(value))
+                )
         level = entry.get("default_reasoning_level")
         # Check the type before set membership: a list/dict level is
         # unhashable and used to abort the checker with a TypeError.
@@ -334,20 +409,21 @@ def main() -> int:
             not isinstance(level, str) or level not in ALLOWED_DEFAULT_LEVELS
         ):
             problems.append(
-                "%s: bad default_reasoning_level %r" % (model_id, level)
+                "%s: bad default_reasoning_level %s"
+                % (safe_id, _safe_repr(level))
             )
         elif level is not None:
             problems.extend(_level_evidence_problems(model_id, entry))
         elif model_id not in MODEL_DEFAULT_IDS:
             problems.append(
                 "%s: missing default_reasoning_level; a served model must "
-                "declare its default reasoning level" % model_id
+                "declare its default reasoning level" % safe_id
             )
         if model_id in MODEL_DEFAULT_IDS and level is not None:
             problems.append(
                 "%s: GPT and Claude keep the model's own default, so the entry "
-                "must not carry default_reasoning_level %r"
-                % (model_id, level)
+                "must not carry default_reasoning_level %s"
+                % (safe_id, _safe_repr(level))
             )
     problems.extend(_runtime_catalog_problems())
     compare_copies = "--copies" in sys.argv[1:]
@@ -367,7 +443,7 @@ def main() -> int:
     for model_id in sorted(EXPECTED_MODEL_IDS - seen):
         problems.append("missing expected model id %s" % model_id)
     for model_id in sorted(seen - EXPECTED_MODEL_IDS):
-        problems.append("unexpected model id %s" % model_id)
+        problems.append("unexpected model id %s" % _safe_string(model_id))
     # Finally, exercise the loader this checker protects rather than only the
     # JSON shape: a catalog the runtime rejects (or interprets differently) must
     # not print OK.

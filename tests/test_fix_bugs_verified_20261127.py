@@ -621,11 +621,11 @@ class RetryPolicyTests(unittest.TestCase):
 
     def test_invalid_member_types_are_rejected(self):
         for document in (
-            {"retry": {"max_retries": 2.9}},
-            {"retry": {"retryable_http_statuses": [True]}},
-            {"retry": {"retryable_http_statuses": [1.9]}},
-            {"retry": {"retryable_http_statuses": ["429"]}},
-            {"retry": {"retryable_error_codes": [1]}},
+            {"schema_version": 1, "retry": {"max_retries": 2.9}},
+            {"schema_version": 1, "retry": {"retryable_http_statuses": [True]}},
+            {"schema_version": 1, "retry": {"retryable_http_statuses": [1.9]}},
+            {"schema_version": 1, "retry": {"retryable_http_statuses": ["429"]}},
+            {"schema_version": 1, "retry": {"retryable_error_codes": [1]}},
         ):
             with self.subTest(document=document):
                 with self.assertRaises(ValueError):

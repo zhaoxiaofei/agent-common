@@ -19,11 +19,15 @@ Counterexample:
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from .endpoint import _stored_endpoint_problem, split_endpoint_credentials
 from .errors import config_error
+
+#: An environment variable name (POSIX shell identifier shape).
+_ENV_KEY_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 #: Facts owned by the shared catalog.  Every reload drops them before applying
@@ -260,9 +264,15 @@ def overlay_catalog(
                     or key_env != key_env.strip()
                 ):
                     raise config_error(
-                        "model %r: api_key_env %r must be a non-empty string "
+                        "model %r: api_key_env must be a non-empty string "
                         "without surrounding whitespace in %s"
-                        % (name, key_env, path)
+                        % (name, path)
+                    )
+                if not _ENV_KEY_NAME_RE.match(key_env):
+                    raise config_error(
+                        "model %r: api_key_env must be an environment variable "
+                        "name (letters, digits or underscore, not starting with "
+                        "a digit) in %s" % (name, path)
                     )
                 update["api_key_env"] = key_env
             pending[name] = update

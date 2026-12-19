@@ -176,6 +176,15 @@ def load_vocabulary(
             tuple(FAIL_CLOSED_SUFFIXES),
             "credential vocabulary %s is not a JSON object" % document_path,
         )
+    if "schema_version" in document:
+        version = document.get("schema_version")
+        if type(version) is not int or version != 1:
+            return (
+                tuple(sorted(FAIL_CLOSED_NAMES)),
+                tuple(sorted(FAIL_CLOSED_SUFFIXES)),
+                "credential vocabulary %s has unsupported schema_version %r"
+                % (document_path, version),
+            )
     names = document.get("names")
     suffixes = document.get("suffixes")
     if not isinstance(names, list) or not names:
@@ -267,9 +276,11 @@ def credential_key(
         are both ``True``.
 
     Counterexample:
-        ``credential_key("prompt_tokens")`` is ``False`` — only the singular
-        ``token`` spelling and the ``_token`` suffix are secrets, or every usage
-        counter would be masked and rejected.
+        ``credential_key("prompt_tokens")`` is ``False`` — its compact spelling
+        is absent from the loaded vocabulary and it matches no credential
+        suffix, so usage counters stay readable.  The standalone ``tokens``
+        spelling is a URL credential in the vocabulary; only ``recovery``'s
+        record-counter exception keeps numeric ``{"tokens": 5}`` readable.
     """
     if names is None or names is CREDENTIAL_KEY_NAMES:
         # The module's own canonical vocabulary is already compact: the hot path.
@@ -692,6 +703,22 @@ def _looks_like_url(text: str, key_predicate=None) -> bool:
 _MAX_DECODE_LAYERS = 64
 
 
+_HOST_PORT_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+:([0-9]{1,5})$")
+
+
+def _is_host_port_segment(segment: str) -> bool:
+    """Whether a path segment is a ``host:port`` pair, not a key:value secret.
+
+    A credential-word hostname such as ``auth:8080`` is a valid authority,
+    not an assignment; treating it as one removed the host from the URL and
+    reported the port as a secret.
+    """
+    match = _HOST_PORT_SEGMENT_RE.match(segment)
+    if match is None:
+        return False
+    return 0 < int(match.group(1)) <= 65535
+
+
 def _decode_repeated(
     segment: str, limit: int = _MAX_DECODE_LAYERS
 ) -> Optional[str]:
@@ -742,6 +769,9 @@ def _redact_path_and_extract(
             # dropping the unreadable segment rather than leaving a possible
             # credential in a persisted base URL, record or overlay.
             continue
+        if _is_host_port_segment(decoded):
+            output.append(segment)
+            continue
         cleaned, found = _replace_assignments(
             decoded,
             key_pred,
@@ -770,7 +800,7 @@ def _redact_value_text(
     """Redact URLs and assignments embedded in one free-text value."""
     text = str(value)
     if _depth > 4:
-        return text
+        return "<redacted>" if _decode_repeated(text) is None else text
     # A value decoded once by query_pairs may still hide a credential behind
     # another percent-encoding layer (``a%26api_key%3DSECRET``).  Decode to a
     # bounded fixed point for scanning; only return the decoded form when a
@@ -793,6 +823,11 @@ def _redact_value_text(
     redacted = _BEARER_TOKEN_RE.sub(
         lambda match: _redact_bearer_token(match, key_predicate), redacted
     )
+    if decoded is None and _decode_repeated(redacted) is None:
+        # The component stayed unreadable past the decode bound and no
+        # structural redaction made it readable: fail closed instead of
+        # returning a possibly credential-bearing encoded blob verbatim.
+        return "<redacted>"
     return redacted
 
 

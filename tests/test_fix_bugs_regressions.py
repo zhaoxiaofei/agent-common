@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -2166,15 +2167,21 @@ class ModelRuntimeWaveTests(unittest.TestCase):
 
     def test_malformed_policy_sections_are_rejected_not_silently_defaulted(self):
         for policy in ({"retry": []}, {"dots": "bad"}, {"compaction": 3}):
+            policy = dict(policy, schema_version=1)
             with self.subTest(policy=policy):
                 with self.assertRaises(ValueError):
                     llm_retry._merge_policy(policy)
         self.assertEqual(
-            llm_retry._merge_policy({"retry": None})["retry"]["max_retries"], 10
+            llm_retry._merge_policy({"schema_version": 1, "retry": None})["retry"][
+                "max_retries"
+            ],
+            10,
         )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "llm_policy.json"
-            path.write_text(json.dumps({"retry": []}), encoding="utf-8")
+            path.write_text(
+                json.dumps({"schema_version": 1, "retry": []}), encoding="utf-8"
+            )
             loaded = llm_retry.load_policy(path)
             self.assertEqual(
                 loaded["retry"]["max_retries"],
@@ -2606,6 +2613,7 @@ class ModelRuntimeWave20261219Tests(unittest.TestCase):
 class LLMRetryWave20261219Tests(unittest.TestCase):
     def test_extreme_policy_values_do_not_overflow(self):
         policy = {
+            "schema_version": 1,
             "retry": {
                 "initial_delay_seconds": 1e308,
                 "multiplier": 2,
@@ -2903,6 +2911,691 @@ class UtilityWave20261219Tests(unittest.TestCase):
             agent_cli.build_dsh_argv(extra_args="--foo"),
             ["dsh", "--profile", "headless", "--json", "--foo"],
         )
+
+
+class _CheckerMixin:
+    def run_catalog(self, document):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "model_catalog.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        output = io.StringIO()
+        with mock.patch.object(
+            check_model_catalog, "CANONICAL", path
+        ), mock.patch.object(check_model_catalog, "COPIES", []):
+            with contextlib.redirect_stdout(output):
+                code = check_model_catalog.main()
+        return code, output.getvalue()
+
+
+class CredentialRedactionWaveTests(unittest.TestCase):
+    """F01/F02/F03/F04/F05/F06/F07/F09/F10."""
+
+    def test_deep_encoded_query_and_fragment_fail_closed(self):
+        encoded = "api_key=SECRET"
+        for _ in range(80):
+            encoded = urllib.parse.quote(encoded, safe="")
+        for url in (
+            "https://host/v1?" + encoded,
+            "https://host/v1#" + encoded,
+        ):
+            with self.subTest(url=url[:25]):
+                self.assertNotIn("SECRET", recovery.redact_text(url))
+                self.assertNotIn("SECRET", redaction._redact_value_text(url))
+                safe, secret = endpoint.split_endpoint_credentials(url)
+                self.assertNotIn("SECRET", safe)
+                self.assertTrue(secret)
+                description = endpoint.endpoint_credentials(url)
+                self.assertNotIn("SECRET", description)
+                with self.assertRaises(model_runtime.ConfigError) as caught:
+                    model_runtime.resolve_agent_selection(
+                        harness="dsh", model=url
+                    )
+                self.assertNotIn("SECRET", str(caught.exception))
+
+    def test_recovery_redact_text_decodes_encoded_assignments(self):
+        for text in ("api_key%3DSECRET", "api_key%253DSECRET"):
+            with self.subTest(text=text):
+                redacted = recovery.redact_text(text)
+                self.assertNotIn("SECRET", redacted)
+                self.assertIn("<redacted>", redacted)
+
+    def test_prep_redaction_bytes_header_pairs_sets_paths_and_collisions(self):
+        for obj in (
+            {"headers": [[b"Authorization", b"SECRETV"]]},
+            {"headers": [(b"Authorization", b"SECRETV")]},
+            ["X-Api-Key", b"SECRETV"],
+        ):
+            with self.subTest(obj=repr(obj)[:30]):
+                self.assertNotIn(
+                    "SECRETV", repr(model_runtime.redact_prep_object(obj))
+                )
+        for obj in (
+            {"x": {"api_key=SECRET"}},
+            {"x": frozenset({"api_key=SECRET"})},
+            {"x": Path("/tmp/api_key=SECRET")},
+        ):
+            with self.subTest(obj=repr(obj)[:30]):
+                self.assertNotIn(
+                    "SECRET", repr(model_runtime.redact_prep_object(obj))
+                )
+        selection = model_runtime.AgentSelection(
+            harness="dsh", model="qwen38-27b", prep_json={"x": {"api_key=SECRET"}}
+        )
+        self.assertNotIn("SECRET", repr(selection))
+        self.assertEqual(
+            model_runtime.redact_prep_object(
+                {"api_key=ONE": "a", "api_key=TWO": "b"}
+            ),
+            {"api_key=<redacted>": "a", "api_key=<redacted> (2)": "b"},
+        )
+        self.assertEqual(
+            len(model_runtime.redact_prep_object({b"api_key": b"ONE", "api_key": "TWO"})),
+            2,
+        )
+
+    def test_recovery_redact_value_recognizes_header_pairs(self):
+        for obj in (
+            {"headers": {"name": "Authorization", "value": "SECRET"}},
+            {"headers": [["Authorization", "SECRET"]]},
+            {"headers": [("X-Api-Key", "SECRET")]},
+            {b"name": b"Authorization", b"value": b"SECRET"},
+        ):
+            with self.subTest(obj=repr(obj)[:30]):
+                self.assertNotIn("SECRET", repr(recovery.redact_value(obj)))
+
+    def test_credential_word_hostnames_with_ports_are_preserved(self):
+        for url in (
+            "http:///auth:8080/v1",
+            "//auth:8080/v1",
+            "ftp://token:443/v1",
+            "auth:8080/v1",
+        ):
+            with self.subTest(url=url):
+                safe, secret = endpoint.split_endpoint_credentials(url)
+                self.assertIn("auth:8080" if "auth" in url else "token:443", safe)
+                self.assertEqual(secret, "")
+                self.assertEqual(endpoint._safe_endpoint_text(url), url)
+
+    def test_netloc_and_malformed_userinfo_credentials_are_scrubbed(self):
+        for url in (
+            "https://api_key=SECRET/v1",
+            "https://api_key=SECRET:8080/v1",
+        ):
+            with self.subTest(url=url):
+                self.assertNotIn("SECRET", endpoint.redact_endpoint_url(url))
+                self.assertTrue(endpoint.endpoint_credentials(url))
+                self.assertNotIn(
+                    "SECRET", endpoint.endpoint_credentials(url)
+                )
+                safe, secret = endpoint.split_endpoint_credentials(url)
+                self.assertNotIn("SECRET", safe)
+                self.assertIn("SECRET", secret)
+                with self.assertRaises(model_runtime.ConfigError) as caught:
+                    model_runtime.resolve_agent_selection(
+                        harness="dsh", model=url
+                    )
+                self.assertNotIn("SECRET", str(caught.exception))
+        malformed = "https://user:pw?@host/v1"
+        self.assertNotIn("pw", endpoint.redact_endpoint_url(malformed))
+        self.assertNotIn("pw", endpoint.endpoint_credentials(malformed))
+        with self.assertRaises(model_runtime.ConfigError) as caught:
+            endpoint.endpoint_base(malformed)
+        self.assertNotIn("pw", str(caught.exception))
+
+
+class VocabularyAndCatalogWaveTests(_CheckerMixin, unittest.TestCase):
+    """F13/F16/F17/F22/F23/F24/F44."""
+
+    def test_vocabulary_schema_version_is_validated_when_present(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "v.json"
+            for version in (99, True, "1", 1.0, None):
+                with self.subTest(version=version):
+                    path.write_text(
+                        json.dumps(
+                            {
+                                "schema_version": version,
+                                "names": ["api_key"],
+                                "suffixes": ["_key"],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    _names, _suffixes, problem = redaction.load_vocabulary(path)
+                    self.assertTrue(problem)
+            path.write_text(
+                json.dumps({"names": ["api_key"], "suffixes": ["_key"]}),
+                encoding="utf-8",
+            )
+            self.assertEqual(redaction.load_vocabulary(path)[2], "")
+            path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "names": ["api_key"],
+                        "suffixes": ["_key"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(redaction.load_vocabulary(path)[2], "")
+
+    def test_credential_key_doc_matches_vocabulary(self):
+        self.assertTrue(redaction.credential_key("tokens"))
+        self.assertFalse(redaction.credential_key("prompt_tokens"))
+        doc = redaction.credential_key.__doc__ or ""
+        self.assertNotIn("only the singular", doc)
+        self.assertIn("tokens", doc)
+
+    def test_catalog_rejects_credential_shaped_api_key_env(self):
+        document = json.loads(
+            check_model_catalog.CANONICAL.read_text(encoding="utf-8")
+        )
+        for entry in document["models"]:
+            if entry["id"] == "qwen3.8-27b":
+                entry["api_key_env"] = "api_key=SECRET"
+        table = {
+            "qwen38-27b": {
+                "id": "qwen3.8-27b",
+                "context_window": 1,
+                "max_tokens": 1,
+            }
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "c.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            with self.assertRaises(model_runtime.ConfigError) as caught:
+                catalog.overlay_catalog(table, path, missing_is_fatal=True)
+            self.assertNotIn("SECRET", str(caught.exception))
+        code, output = self.run_catalog(document)
+        self.assertEqual(code, 1)
+        self.assertIn("bad api_key_env", output)
+        self.assertNotIn("SECRET", output)
+        original = model_runtime.AGENT_MODELS["qwen38-27b"].get("api_key_env")
+        model_runtime.AGENT_MODELS["qwen38-27b"]["api_key_env"] = "api_key=SECRET"
+        try:
+            for action in (
+                lambda: model_runtime.dsh_patch_text(
+                    model_runtime.resolve_agent_selection(
+                        harness="dsh", model="qwen38-27b"
+                    )
+                ),
+                lambda: model_runtime.codex_provider_args(
+                    model_runtime.resolve_agent_selection(
+                        harness="gpt-codex", model="qwen38-27b"
+                    )
+                ),
+            ):
+                with self.assertRaises(model_runtime.ConfigError) as caught:
+                    action()
+                self.assertNotIn("SECRET", str(caught.exception))
+        finally:
+            model_runtime.AGENT_MODELS["qwen38-27b"]["api_key_env"] = original
+
+    def test_checker_redacts_malformed_catalog_values(self):
+        document = json.loads(
+            check_model_catalog.CANONICAL.read_text(encoding="utf-8")
+        )
+        for entry in document["models"]:
+            if entry["id"] == "qwen3.8-27b":
+                entry["base_url"] = ["https://user:pw@host/v1"]
+                entry["provider"] = ["api_key=SECRET"]
+        code, output = self.run_catalog(document)
+        self.assertEqual(code, 1)
+        self.assertIn("bad base_url", output)
+        self.assertIn("bad provider", output)
+        self.assertNotIn("pw", output)
+        self.assertNotIn("SECRET", output)
+
+    def test_checker_redacts_remaining_malformed_catalog_diagnostics(self):
+        document = json.loads(
+            check_model_catalog.CANONICAL.read_text(encoding="utf-8")
+        )
+        document["updated_at"] = "api_key=SECRET"
+        for entry in document["models"]:
+            if entry["id"] == "qwen3.8-27b":
+                entry["context_window"] = "api_key=SECRET"
+                entry["verified_at"] = "api_key=SECRET"
+                entry["chat_max_tokens"] = "api_key=SECRET"
+            if entry["id"] == "gpt-6.1-sol":
+                entry["default_reasoning_level"] = "api_key=SECRET"
+        code, output = self.run_catalog(document)
+        self.assertEqual(code, 1)
+        self.assertNotIn("SECRET", output)
+        self.assertIn("bad updated_at", output)
+        self.assertIn("bad context_window", output)
+        self.assertIn("bad verified_at", output)
+        self.assertIn("bad chat_max_tokens", output)
+        self.assertIn("must not carry default_reasoning_level", output)
+
+    def test_cross_repo_compares_sanitized_catalog_base_url(self):
+        document = json.loads(
+            (Path(__file__).resolve().parents[1] / "agent_common" / "model_catalog.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        for entry in document["models"]:
+            if entry["id"] == "qwen3.8-27b":
+                entry["base_url"] = "https://user:pw@qwen.example/v1"
+        catalogue = {entry["id"]: entry for entry in document["models"]}
+        observed = {}
+        for model_id, entry in catalogue.items():
+            item = {
+                "context_window": entry["context_window"],
+                "max_tokens": entry["max_tokens"],
+            }
+            if entry.get("chat_max_tokens") is not None:
+                item["chat_max_tokens"] = entry["chat_max_tokens"]
+            for field in (
+                "base_url",
+                "default_reasoning_level",
+                "provider",
+                "api_key_env",
+            ):
+                if entry.get(field):
+                    item[field] = entry[field]
+            if model_id == "qwen3.8-27b":
+                item["base_url"] = "https://qwen.example/v1"
+            observed[model_id] = item
+        output = io.StringIO()
+        with mock.patch.object(
+            check_cross_repo_consistency,
+            "_read_catalogue",
+            return_value=(catalogue, ""),
+        ), mock.patch.object(
+            check_cross_repo_consistency, "probe", return_value=observed
+        ):
+            with contextlib.redirect_stdout(output):
+                code = check_cross_repo_consistency.main()
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertNotIn("pw", output.getvalue())
+
+    def test_readme_narrows_copy_hash_scope_to_actual_files(self):
+        readme = (
+            Path(__file__).resolve().parents[1] / "README.md"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn(
+            "hashes each submodule copy against the canonical\nfiles", readme
+        )
+        self.assertIn("model_catalog.json", readme)
+        self.assertIn("llm_policy.json", readme)
+        self.assertIn("llm_retry.py", readme)
+
+    def test_selection_problem_uses_catalog_key_env(self):
+        original_path = model_runtime._MODEL_CATALOG_PATH
+        document = json.loads(original_path.read_text(encoding="utf-8"))
+        for entry in document["models"]:
+            if entry["id"] == "dots3-note-prev":
+                entry["api_key_env"] = "CUSTOM_DOTS_KEY"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "c.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            model_runtime._MODEL_CATALOG_PATH = path
+            try:
+                model_runtime.reload_model_catalog()
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    selection = model_runtime.resolve_agent_selection(
+                        harness="dsh", model="dots3-note-preview"
+                    )
+                    problem = model_runtime.selection_problem(selection)
+            finally:
+                model_runtime._MODEL_CATALOG_PATH = original_path
+                model_runtime.reload_model_catalog()
+        self.assertIn("Export CUSTOM_DOTS_KEY", problem)
+        self.assertNotIn("DOTS_API_KEY is not set", problem)
+
+    def test_catalog_overlay_api_key_env_rejections_are_credential_free(self):
+        base = json.loads(
+            Path("agent_common/model_catalog.json").read_text(encoding="utf-8")
+        )
+        for bad in (" api_key=SECRET ", ["api_key=SECRET"], "API_KEY\n"):
+            document = json.loads(json.dumps(base))
+            for entry in document["models"]:
+                if entry["id"] == "qwen3.8-27b":
+                    entry["api_key_env"] = bad
+            table = {
+                "qwen38-27b": {
+                    "id": "qwen3.8-27b",
+                    "context_window": 1,
+                    "max_tokens": 1,
+                }
+            }
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "c.json"
+                path.write_text(json.dumps(document), encoding="utf-8")
+                with self.assertRaises(model_runtime.ConfigError) as caught:
+                    catalog.overlay_catalog(table, path, missing_is_fatal=True)
+                message = str(caught.exception)
+                self.assertNotIn("SECRET", message)
+                self.assertNotIn("API_KEY", message)
+                self.assertIn("api_key_env must be a non-empty string", message)
+
+    def test_runtime_api_key_env_regex_rejects_trailing_newline(self):
+        original = model_runtime.AGENT_MODELS["qwen38-27b"].get("api_key_env")
+        try:
+            for value in ("API_KEY\n", "API_KEY\r", "API_KEY\x00"):
+                model_runtime.AGENT_MODELS["qwen38-27b"]["api_key_env"] = value
+                with self.subTest(value=value):
+                    with self.assertRaises(model_runtime.ConfigError):
+                        model_runtime._provider_family_settings(
+                            model_runtime.resolve_agent_selection(
+                                harness="dsh", model="qwen38-27b"
+                            )
+                        )
+        finally:
+            model_runtime.AGENT_MODELS["qwen38-27b"]["api_key_env"] = original
+
+
+class ModelRuntimeAndPolicyWaveTests(unittest.TestCase):
+    """F19/F26/F29/F30/F34/F35/F38/F39."""
+
+    def test_effective_agent_model_redacts_harness(self):
+        for argv in (
+            ["dsh", "--harness", "api_key=SECRET", "--model", "gpt-sol"],
+            ["dsh", "--endpoint", "https://host/v1", "--harness", "api_key=SECRET"],
+        ):
+            with self.subTest(argv=argv):
+                record = model_runtime.effective_agent_model(argv)
+                self.assertNotIn("SECRET", json.dumps(record))
+                self.assertIn("redacted", record["harness"])
+
+    def test_merge_policy_requires_present_schema_version(self):
+        for document in ({}, {"retry": {"max_retries": 2}}):
+            with self.subTest(document=document):
+                with self.assertRaises(ValueError):
+                    llm_retry._merge_policy(document)
+        self.assertEqual(
+            llm_retry._merge_policy(
+                {"schema_version": 1, "retry": {"max_retries": 2}}
+            )["retry"]["max_retries"],
+            2,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "p.json"
+            path.write_text(
+                json.dumps({"retry": {"max_retries": 2}}), encoding="utf-8"
+            )
+            loaded = llm_retry.load_policy(path)
+        self.assertEqual(
+            loaded["retry"]["max_retries"],
+            llm_retry.DEFAULT_POLICY["retry"]["max_retries"],
+        )
+
+    def test_retry_schedule_validates_document_schema_and_sections(self):
+        for document in (
+            {"schema_version": 99, "retry": {"max_retries": 2}},
+            {"schema_version": True, "retry": {}},
+            {"dots": "bad", "retry": {}},
+            {"compaction": {"compaction_retries": "2"}, "retry": {}},
+        ):
+            with self.subTest(document=document):
+                with self.assertRaises(ValueError):
+                    llm_retry.RetrySchedule(document)
+        self.assertEqual(
+            llm_retry.RetrySchedule({"retry": {"max_retries": 2}}).max_retries,
+            2,
+        )
+
+    def test_deep_prep_json_is_rejected_with_config_error(self):
+        for builder in (
+            lambda: model_runtime.parse_prep_json(
+                json.dumps(self._nested(200))
+            ),
+            lambda: model_runtime.resolve_agent_selection(
+                harness="dsh",
+                model="https://host/v1",
+                prep_json=self._nested(200),
+            ),
+        ):
+            with self.assertRaises(model_runtime.ConfigError):
+                builder()
+
+    @staticmethod
+    def _nested(depth):
+        value = {}
+        cursor = value
+        for _ in range(depth):
+            cursor["x"] = {}
+            cursor = cursor["x"]
+        return value
+
+    def test_env_base_url_preserves_query_value_ending_in_slash(self):
+        with mock.patch.dict(
+            os.environ,
+            {"PAPER_DOTS_BASE_URL": "https://gateway.example/v1?path=/"},
+            clear=True,
+        ):
+            selection = model_runtime.resolve_agent_selection(
+                harness="dsh", model="dots3-note-preview"
+            )
+            self.assertEqual(
+                model_runtime._provider_family_settings(selection)["base_url"],
+                "https://gateway.example/v1?path=/",
+            )
+            patch = model_runtime.dsh_patch_text(selection)
+        self.assertIn('baseURL: "https://gateway.example/v1?path=/"', patch)
+        with mock.patch.dict(
+            os.environ,
+            {"PAPER_QWEN_BASE_URL": "https://gateway.example/v1?next=/"},
+            clear=True,
+        ):
+            codex = model_runtime.resolve_agent_selection(
+                harness="gpt-codex", model="qwen38-27b"
+            )
+            args = model_runtime.codex_provider_args(codex)
+        self.assertIn(
+            'model_providers.qwen.base_url="https://gateway.example/v1?next=/"',
+            args,
+        )
+
+    def test_capacity_overrides_validate_and_are_not_silently_ignored(self):
+        for model in ("deepseek-flash", "gpt-sol", "claude-opus"):
+            with self.subTest(model=model):
+                selection = model_runtime.resolve_agent_selection(
+                    harness="dsh", model=model
+                )
+                with self.assertRaises(model_runtime.ConfigError) as caught:
+                    model_runtime.dsh_patch_text(
+                        selection, max_tokens_override=9999999
+                    )
+                self.assertIn("below the context window", str(caught.exception))
+                with self.assertRaises(model_runtime.ConfigError):
+                    model_runtime.dsh_patch_text(
+                        selection, max_tokens_override=1000
+                    )
+        qwen = model_runtime.resolve_agent_selection(
+            harness="dsh", model="qwen38-27b"
+        )
+        patch = model_runtime.dsh_patch_text(qwen, max_tokens_override=1000)
+        self.assertIn("maxTokens: 1000", patch)
+
+    def test_duplicate_compaction_provider_is_config_error_from_patch(self):
+        selection = model_runtime.resolve_agent_selection(
+            harness="dsh", model="dots3-note-preview"
+        )
+        with self.assertRaises(model_runtime.ConfigError):
+            model_runtime.dsh_patch_text(
+                selection, provider_override="dots-compaction"
+            )
+
+    def test_empty_policy_mapping_uses_defaults_not_ambient_file(self):
+        fake = llm_retry._copy(llm_retry.DEFAULT_POLICY)
+        fake["retry"]["max_retries"] = 77
+        with mock.patch.object(llm_retry, "load_policy", return_value=fake):
+            rendered = llm_retry.retry_policy_yaml({})
+            self.assertIn("maxRetries: 10", rendered)
+            self.assertNotIn("maxRetries: 77", rendered)
+            self.assertEqual(
+                llm_retry.dots_compaction({})["compaction_provider"],
+                llm_retry.DEFAULT_POLICY["dots"]["compaction_provider"],
+            )
+            summary = llm_retry.compaction_basic_yaml({}, "", "m")
+            self.assertIn("compaction-basic", summary)
+            overlay = llm_retry.dots_dsh_overlay(
+                {},
+                model="m",
+                base_url="https://h/v1",
+                context_window=100,
+                max_tokens=10,
+            )
+            self.assertIn("compaction-basic", overlay)
+
+
+class ProxyComponentRecoveryWaveTests(unittest.TestCase):
+    """F31/F32/F33/F40/F43."""
+
+    def test_deep_merge_rejects_cycles_and_depth_through_lists(self):
+        cyclic_list = []
+        cyclic_list.append(cyclic_list)
+        cyclic_mapping = {}
+        cyclic_mapping["self"] = cyclic_mapping
+        deep = []
+        cursor = deep
+        for _ in range(100):
+            child = []
+            cursor.append(child)
+            cursor = child
+        for override in (
+            {"a": cyclic_list},
+            {"a": [cyclic_mapping]},
+            {"a": deep},
+        ):
+            with self.subTest(override=repr(override)[:30]):
+                with self.assertRaises(model_runtime.ConfigError):
+                    proxy.deep_merge({}, override)
+
+    def test_write_manifest_is_safe_under_concurrency(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [{"path": ".", "commit": "a" * 40, "dirty": False}] * 50
+            barrier = threading.Barrier(4)
+            errors = []
+
+            def worker(index):
+                barrier.wait()
+                for _ in range(20):
+                    try:
+                        components.write_manifest(
+                            root, rows, copy_id="c%d" % index
+                        )
+                    except Exception as exc:  # pragma: no cover - the bug
+                        errors.append(exc)
+
+            threads = [
+                threading.Thread(target=worker, args=(index,))
+                for index in range(4)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(errors, [])
+            parsed = json.loads((root / "repo-commits.json").read_text())
+            self.assertIn(parsed["copy_id"], {"c0", "c1", "c2", "c3"})
+            self.assertEqual(
+                list(root.glob("repo-commits.json.*.tmp")),
+                [],
+            )
+
+    def test_compaction_proxy_target_normalizes_chat_completions_path(self):
+        selection = model_runtime.resolve_agent_selection(
+            harness="dsh", model="dots3-note-preview"
+        )
+        target = proxy.compaction_proxy_target(
+            selection, base_url_override="https://h/v1/chat/completions"
+        )
+        self.assertEqual(target, "https://h/v1")
+        server, base = proxy.start_compaction_proxy(target)
+        try:
+            self.assertTrue(base)
+            self.assertEqual(
+                server.target_path("/chat/completions"),
+                "/v1/chat/completions",
+            )
+        finally:
+            if server is not None:
+                server.stop()
+
+    def test_start_normalizes_superseded_in_progress_spellings(self):
+        for previous_status in (
+            "in progress",
+            "in-progress",
+            "in_progress",
+            "interrupted",
+        ):
+            with self.subTest(
+                previous_status=previous_status
+            ), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "run.json").write_text(
+                    json.dumps(
+                        {
+                            "run_id": "run-a",
+                            "status": previous_status,
+                            "started_at": "t",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                recovery.RecoveryJournal(root, "run-a").start(
+                    {"command": "second"}
+                )
+                superseded = json.loads(
+                    (root / "run.superseded.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(superseded["status"], "interrupted")
+                self.assertIn("superseded", superseded["status_detail"])
+
+    def test_start_preserves_a_completed_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = recovery.RecoveryJournal(root / "rec", "run-a")
+            first.start({"command": "first"})
+            first.finalize(
+                "completed",
+                summary={"events": 3},
+                exit_code=0,
+            )
+            second = recovery.RecoveryJournal(root / "rec", "run-a")
+            second.start({"command": "second"})
+            superseded = json.loads(
+                (root / "rec" / "run.superseded.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(superseded["status"], "completed")
+            self.assertIn("superseded", superseded["status_detail"])
+            self.assertEqual(superseded["summary"], {"events": 3})
+            self.assertEqual(superseded["metadata"], {"command": "first"})
+            live = json.loads(
+                (root / "rec" / "run.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(live["status"], "in_progress")
+
+    def test_durations_path_rejects_path_traversal_namespaces(self):
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": "/home/user", "XDG_CACHE_HOME": ""},
+            clear=True,
+        ):
+            for namespace in (
+                "../evil",
+                "/absolute",
+                "a/b",
+                "a\\b",
+                ".",
+                "..",
+                "",
+                "bad\x00name",
+            ):
+                with self.subTest(namespace=namespace):
+                    with self.assertRaises(ValueError):
+                        testperf.durations_path(namespace, "X")
+            self.assertEqual(
+                testperf.durations_path("gdp", "X"),
+                Path("/home/user/.cache/paper-test-durations/gdp.json"),
+            )
 
 
 if __name__ == "__main__":

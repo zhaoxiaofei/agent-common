@@ -665,6 +665,13 @@ def _deduplicated_mapping_key(key: Any, result: Mapping[str, Any]) -> Any:
         suffix += 1
 
 
+def _is_header_name(value: Any) -> bool:
+    """Whether a header-pair name element names a credential header."""
+    if not isinstance(value, (str, bytes, bytearray)):
+        return False
+    return _credential_key(value) or _authorization_key(value)
+
+
 def redact_value(
     value: Any, _seen: Optional[set] = None, _depth: int = 0
 ) -> Any:
@@ -687,12 +694,28 @@ def redact_value(
             return "<cycle>"
         seen.add(marker)
         try:
+            entries = list(value.items())
+            header_name = None
+            has_value = False
+            for key, item in entries:
+                lowered = _redacted_key_text(key).strip().lower()
+                if lowered == "name":
+                    header_name = item
+                elif lowered == "value":
+                    has_value = True
+            header_secret = (
+                has_value
+                and header_name is not None
+                and _is_header_name(header_name)
+            )
             result = {}
-            for key, item in value.items():
+            for key, item in entries:
                 redacted_key = _deduplicated_mapping_key(
                     _redacted_mapping_key(key), result
                 )
-                if _record_key_is_credential(key, item):
+                if header_secret and _redacted_key_text(key).strip().lower() == "value":
+                    result[redacted_key] = "<redacted>"
+                elif _record_key_is_credential(key, item):
                     result[redacted_key] = "<redacted>"
                 else:
                     result[redacted_key] = redact_value(item, seen, _depth + 1)
@@ -706,6 +729,15 @@ def redact_value(
             return "<cycle>"
         seen.add(marker)
         try:
+            if (
+                isinstance(value, (list, tuple))
+                and len(value) == 2
+                and _is_header_name(value[0])
+            ):
+                return [
+                    redact_value(value[0], seen, _depth + 1),
+                    "<redacted>",
+                ]
             return [redact_value(item, seen, _depth + 1) for item in value]
         finally:
             seen.discard(marker)
@@ -784,8 +816,9 @@ def redact_text(text: str) -> str:
 
     URL userinfo, credential-named query values, ``Bearer``/``Basic`` tokens,
     JSON/quoted assignments and plural or spaced credential names are masked.
-    Ordinary prose ("the token expired") and generation counters such as
-    ``max_tokens=512`` are left alone.
+    Percent-encoded assignments are decoded (bounded, fail-closed) with the
+    same shared scanner the endpoint redactor uses.  Ordinary prose ("the token
+    expired") and generation counters such as ``max_tokens=512`` are left alone.
 
     Example: ``redact_text("token=abc123 failed")`` returns
     ``"token=<redacted> failed"``.
@@ -793,13 +826,9 @@ def redact_text(text: str) -> str:
     Counterexample: prose such as "the token expired" is unchanged; there is
     no assignment value to mask.
     """
-    def _url(match: "re.Match[str]") -> str:
-        return _redact_url(match.group(0))
-
-    redacted = _URL_RE.sub(_url, str(text))
-    redacted = _redact_cli_flags(redacted)
-    redacted = _BEARER_RE.sub(_redact_bearer, redacted)
-    return _redact_assignments(redacted)
+    return _redaction._redact_value_text(
+        str(text), _credential_key, _authorization_key
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1339,17 +1368,38 @@ class RecoveryJournal:
                 previous = json.loads(self.run_path.read_text(encoding="utf-8"))
             except (OSError, ValueError, RecursionError):
                 previous = None
-            if isinstance(previous, dict) and previous.get("status") == "in_progress":
-                superseded = {
-                    "run_id": redact_text(
-                        str(previous.get("run_id") or self._safe_run_id)
-                    ),
-                    "status": "interrupted",
-                    "status_detail": "interrupted (superseded by a new start)",
-                    "started_at": previous.get("started_at"),
-                    "finished_at": started_at,
-                    "metadata": previous.get("metadata"),
-                }
+            if isinstance(previous, dict):
+                previous_status = previous.get("status")
+                canonical, detail = normalize_status(previous_status)
+                if previous_status in (None, "") or canonical == "in_progress":
+                    superseded_status = "interrupted"
+                    superseded_detail = "interrupted (superseded by a new start)"
+                else:
+                    superseded_status = (
+                        canonical if canonical != "unknown" else str(previous_status)
+                    )
+                    if canonical == "interrupted":
+                        superseded_detail = (
+                            detail or "interrupted (superseded by a new start)"
+                        )
+                    else:
+                        superseded_detail = (
+                            "%s (superseded by a new start)"
+                            % (detail or previous_status)
+                        )
+                superseded = dict(previous)
+                superseded.update(
+                    {
+                        "run_id": redact_text(
+                            str(previous.get("run_id") or self._safe_run_id)
+                        ),
+                        "status": superseded_status,
+                        "status_detail": superseded_detail,
+                        "started_at": previous.get("started_at"),
+                        "finished_at": started_at,
+                        "metadata": previous.get("metadata"),
+                    }
+                )
                 _atomic_write_text(
                     self.directory / "run.superseded.json",
                     json.dumps(

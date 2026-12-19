@@ -27,6 +27,7 @@ import http.server
 import json
 import math
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -587,12 +588,28 @@ DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 
 #: Every direct (non-harness) model API the three repos know about.  A
 #: ``key_env`` of ``None`` means the endpoint is local and keyless.
+_ENV_KEY_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
 def _catalog_key_env(model_id: str, fallback: Optional[str]) -> Optional[str]:
     """The key environment variable owned by the shared catalog entry."""
     value = (AGENT_MODELS.get(model_id) or {}).get("api_key_env")
-    if isinstance(value, str) and value.strip():
+    if isinstance(value, str) and value.strip() and _ENV_KEY_NAME_RE.match(value):
         return value
     return fallback
+
+
+def _validated_catalog_key_env(model_id: str, fallback: str) -> str:
+    """The catalog entry's api_key_env, rejecting a non-identifier spelling."""
+    value = model_fact(model_id, "api_key_env")
+    if value is None:
+        return fallback
+    if not isinstance(value, str) or not _ENV_KEY_NAME_RE.match(value):
+        raise ConfigError(
+            "model catalog %s api_key_env must be an environment variable name"
+            % model_id
+        )
+    return value
 
 
 API_PROVIDER_DEFAULTS: Dict[str, Dict[str, Optional[str]]] = {
@@ -1894,7 +1911,24 @@ class _FrozenList(list):
     __imul__ = _immutable
 
 
-def _freeze_prep(value: Any) -> Any:
+_MAX_PREP_DEPTH = 64
+
+
+def _check_prep_depth(value: Any, depth: int = 0) -> None:
+    """Reject a prep tree deeper than the documented bound with ConfigError."""
+    if depth > _MAX_PREP_DEPTH:
+        raise ConfigError("--agent-model-prep-json is nested too deeply")
+    if isinstance(value, Mapping):
+        for item in value.values():
+            if isinstance(item, (Mapping, list, tuple)):
+                _check_prep_depth(item, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, (Mapping, list, tuple)):
+                _check_prep_depth(item, depth + 1)
+
+
+def _freeze_prep(value: Any, _depth: int = 0) -> Any:
     """A recursively frozen, deep-copied ``prep_json`` tree.
 
     The ``AgentSelection`` dataclass is frozen, so one consumer must not be
@@ -1902,12 +1936,17 @@ def _freeze_prep(value: Any) -> Any:
     The copy is also detached from the caller's object, so later mutation of
     the caller's mapping cannot alter the stored selection.
     """
+    if _depth > _MAX_PREP_DEPTH:
+        raise ConfigError("--agent-model-prep-json is nested too deeply")
     if isinstance(value, Mapping):
         return _FrozenDict(
-            (key, _freeze_prep(item)) for key, item in value.items()
+            (key, _freeze_prep(item, _depth + 1))
+            for key, item in value.items()
         )
     if isinstance(value, (list, tuple)):
-        return _FrozenList(_freeze_prep(item) for item in value)
+        return _FrozenList(
+            _freeze_prep(item, _depth + 1) for item in value
+        )
     return value
 
 
@@ -1939,6 +1978,7 @@ def parse_prep_json(value: Any) -> Dict[str, Any]:
             raise ConfigError(
                 "--agent-model-prep-json is not valid JSON: %s" % exc
             ) from None
+        _check_prep_depth(value)
         return value
     try:
         # The default decoder accepts NaN/Infinity, which are not valid JSON
@@ -1952,6 +1992,7 @@ def parse_prep_json(value: Any) -> Dict[str, Any]:
         raise ConfigError("--agent-model-prep-json is not valid JSON: %s" % exc) from None
     if not isinstance(parsed, dict):
         raise ConfigError("--agent-model-prep-json must be a JSON object")
+    _check_prep_depth(parsed)
     return parsed
 
 
@@ -2008,7 +2049,24 @@ def _env_base_url(name: str, default: str) -> Tuple[str, str]:
     into the provider key instead.
     """
     base, secret = split_endpoint_credentials(_env(name, default))
-    return base.rstrip("/"), secret
+    try:
+        parsed = urllib.parse.urlsplit(base)
+    except ValueError:
+        return base, secret
+    # Strip trailing slashes from the path only; a whole-string ``rstrip``
+    # truncated non-secret query values that legitimately end in ``/``.
+    return (
+        urllib.parse.urlunsplit(
+            (
+                parsed.scheme,
+                parsed.netloc,
+                parsed.path.rstrip("/"),
+                parsed.query,
+                parsed.fragment,
+            )
+        ),
+        secret,
+    )
 
 
 def _normalized_family(selection: AgentSelection) -> str:
@@ -2177,8 +2235,8 @@ def _provider_family_settings(selection: AgentSelection) -> Dict[str, Any]:
         )
         if not _env("PAPER_QWEN_BASE_URL"):
             base_secret = _CATALOG_BASE_SECRETS.get("qwen38-27b") or base_secret
-        key_env = str(
-            model_fact("qwen38-27b", "api_key_env") or "PAPER_QWEN_API_KEY"
+        key_env = _validated_catalog_key_env(
+            "qwen38-27b", "PAPER_QWEN_API_KEY"
         )
         return {
             "family": family,
@@ -2197,10 +2255,9 @@ def _provider_family_settings(selection: AgentSelection) -> Dict[str, Any]:
         }
     if family == "dots":
         compaction = dots_compaction(LLM_POLICY)
-        regular_env = str(
-            model_fact("dots3-note-preview", "api_key_env")
-            or compaction.get("regular_api_key_env")
-            or "DOTS_API_KEY"
+        regular_env = _validated_catalog_key_env(
+            "dots3-note-preview",
+            str(compaction.get("regular_api_key_env") or "DOTS_API_KEY"),
         )
         compaction_key = _env(compaction["compaction_api_key_env"])
         for alias in compaction.get("compaction_api_key_aliases") or ():
@@ -2453,9 +2510,15 @@ def selection_problem(
                 % effective.harness
             )
     if family == "dots" and not settings["api_key"]:
+        key_env = str(settings.get("api_key_env") or "DOTS_API_KEY")
+        alias = (
+            " (or PAPER_DOTS_API_KEY)"
+            if key_env != "PAPER_DOTS_API_KEY"
+            else ""
+        )
         return (
-            "DOTS_API_KEY is not set; dots3-note-preview needs the Dots API "
-            "key. Export DOTS_API_KEY (or PAPER_DOTS_API_KEY)."
+            "%s is not set; dots3-note-preview needs the Dots API key. "
+            "Export %s%s." % (key_env, key_env, alias)
         )
     return ""
 
@@ -2536,29 +2599,41 @@ def _non_secret_query(url: Any) -> str:
     except ValueError:
         return ""
     kept = []
-    for key, value in _query_pairs(parsed.query):
-        decoded_key = _redaction._decode_repeated(key)
-        decoded_value = _redaction._decode_repeated(value)
-        if (
-            decoded_key is None
-            or decoded_value is None
-            or _secret_query_key(key)
-            or _secret_query_key(decoded_key)
-        ):
+    for piece in re.split(r"[&;]", parsed.query):
+        if not piece:
             continue
-        if _redaction._redact_value_text(
-            key, _credential_key, _redaction._authorization_key
-        ) != key:
+        pairs = _query_pairs(piece)
+        if not pairs:
             continue
-        kept.append(
-            (
-                key,
-                _redaction._redact_value_text(
-                    value, _credential_key, _redaction._authorization_key
-                ),
+        for key, value in pairs:
+            decoded_key = _redaction._decode_repeated(key)
+            decoded_value = _redaction._decode_repeated(value)
+            if (
+                decoded_key is None
+                or decoded_value is None
+                or _secret_query_key(key)
+                or _secret_query_key(decoded_key)
+            ):
+                continue
+            redacted_key = _redaction._redact_value_text(
+                key, _credential_key, _redaction._authorization_key
             )
-        )
-    return urllib.parse.urlencode(kept, doseq=True) if kept else ""
+            if redacted_key != key:
+                continue
+            redacted_value = _redaction._redact_value_text(
+                value, _credential_key, _redaction._authorization_key
+            )
+            if redacted_value == value:
+                # Keep the caller's original query spelling verbatim when no
+                # credential was masked (for example ``path=/``).
+                kept.append(piece)
+            else:
+                kept.append(
+                    urllib.parse.urlencode(
+                        [(redacted_key, redacted_value)], doseq=True
+                    )
+                )
+    return "&".join(kept) if kept else ""
 
 
 def _is_loopback_url(value: Any) -> bool:
@@ -2985,28 +3060,43 @@ def dsh_patch_text(
             DOTS_CONTEXT_WINDOW,
             DOTS_MAX_TOKENS,
         )
-        return dots_dsh_overlay(
-            LLM_POLICY,
-            model=model,
-            provider=provider_override or settings.get("provider") or "dots",
-            base_url=base_url,
-            context_window=context_window,
-            max_tokens=max_tokens,
-            regular_api_key_env=settings["api_key_env"],
-            compaction_base_url=compaction_base,
-            # The proxy owns the retries only when the caller started one; a
-            # direct compaction URL keeps its own retryPolicy.
-            compaction_is_proxy=bool(proxy_in_path),
-            # The overlay keeps a direct-caller fallback for an unrecognised
-            # spelling, but an operator-supplied level must validate like
-            # every other family: README documents an unknown level as an
-            # error, never a silent fallback.
-            reasoning_effort=normalize_reasoning_effort(
-                "dots3-note-preview",
-                effort_override or settings["effort"] or DOTS_DEFAULT_EFFORT,
-            ),
-        )
+        try:
+            return dots_dsh_overlay(
+                LLM_POLICY,
+                model=model,
+                provider=provider_override or settings.get("provider") or "dots",
+                base_url=base_url,
+                context_window=context_window,
+                max_tokens=max_tokens,
+                regular_api_key_env=settings["api_key_env"],
+                compaction_base_url=compaction_base,
+                # The proxy owns the retries only when the caller started one; a
+                # direct compaction URL keeps its own retryPolicy.
+                compaction_is_proxy=bool(proxy_in_path),
+                # The overlay keeps a direct-caller fallback for an unrecognised
+                # spelling, but an operator-supplied level must validate like
+                # every other family: README documents an unknown level as an
+                # error, never a silent fallback.
+                reasoning_effort=normalize_reasoning_effort(
+                    "dots3-note-preview",
+                    effort_override or settings["effort"] or DOTS_DEFAULT_EFFORT,
+                ),
+            )
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
     if family == "deepseek":
+        if context_window_override is not None or max_tokens_override is not None:
+            _resolve_token_capacities(
+                settings,
+                context_window_override,
+                max_tokens_override,
+                DEEPSEEK_CONTEXT_WINDOW,
+                DEEPSEEK_MAX_TOKENS,
+            )
+            raise ConfigError(
+                "context window and max tokens overrides are not supported on "
+                "the deepseek route"
+            )
         model = (
             _redacted_endpoint_text(raw_model)
             or selection.effective_model_id()
@@ -3038,6 +3128,18 @@ def dsh_patch_text(
                 json.dumps(model),
                 json.dumps(effort),
             )
+        )
+    if context_window_override is not None or max_tokens_override is not None:
+        _resolve_token_capacities(
+            settings,
+            context_window_override,
+            max_tokens_override,
+            settings.get("context_window") or 1,
+            settings.get("max_tokens") or 1,
+        )
+        raise ConfigError(
+            "context window and max tokens overrides are not supported on "
+            "the %s route" % family
         )
     info = dict(raw_info) if raw_info else selection.model_info()
     model = _redacted_endpoint_text(
@@ -3187,7 +3289,7 @@ def codex_provider_args(
                 "model_providers.deepseek.base_url", "https://api.deepseek.com"
             ),
             _codex_config(
-                "model_providers.deepseek.env_key", settings["api_key_env"]
+                "model_providers.deepseek.env_key", (_redacted_endpoint_text(settings["api_key_env"]) or settings["api_key_env"])
             ),
             _codex_config("model_providers.deepseek.wire_api", "responses"),
             _codex_config("web_search", "disabled"),
@@ -3220,7 +3322,7 @@ def codex_provider_args(
                 _normalized_route_base_url(settings["base_url"]),
             ),
             _codex_config(
-                "model_providers.qwen.env_key", settings["api_key_env"]
+                "model_providers.qwen.env_key", (_redacted_endpoint_text(settings["api_key_env"]) or settings["api_key_env"])
             ),
             _codex_config("model_providers.qwen.wire_api", "responses"),
             _codex_config("web_search", "disabled"),
@@ -3250,7 +3352,7 @@ def codex_provider_args(
                 "model_providers.dots.base_url",
                 _normalized_route_base_url(settings["base_url"]),
             ),
-            _codex_config("model_providers.dots.env_key", settings["api_key_env"]),
+            _codex_config("model_providers.dots.env_key", (_redacted_endpoint_text(settings["api_key_env"]) or settings["api_key_env"])),
             _codex_config("model_providers.dots.wire_api", "responses"),
             _codex_config("web_search", "disabled"),
             _codex_config(
@@ -3501,7 +3603,9 @@ def effective_agent_model(cmd: Sequence[Any]) -> Dict[str, Any]:
             # ``--model`` branch uses.
             "name": _redacted_endpoint_text(model_name),
             "endpoint": _redacted_endpoint_text(endpoint),
-            "harness": _arg("--harness", "dsh"),
+            "harness": (
+                _redacted_endpoint_text(_arg("--harness", "dsh")) or "dsh"
+            ),
             # The record is secret-free: report only whether a key reached the
             # command, never its value.
             "api_key_set": bool(
@@ -3530,7 +3634,7 @@ def effective_agent_model(cmd: Sequence[Any]) -> Dict[str, Any]:
         return {
             "name": record_model,
             "id": info.get("id") or record_model,
-            "harness": _arg("--harness"),
+            "harness": _redacted_endpoint_text(_arg("--harness")),
             "api_key_set": bool(
                 _arg("--api-key")
                 or _arg("--agent-model-api-key")
@@ -3573,6 +3677,18 @@ def effective_agent_model(cmd: Sequence[Any]) -> Dict[str, Any]:
         "harness": None,
         "source": "external CLI config (not recorded; the CLI owns the model)",
     }
+
+
+def _unique_prep_key(key_text: str, result: Mapping[str, Any]) -> str:
+    """Disambiguate a redacted mapping key so no entry is silently dropped."""
+    if key_text not in result:
+        return key_text
+    suffix = 2
+    while True:
+        candidate = "%s (%d)" % (key_text, suffix)
+        if candidate not in result:
+            return candidate
+        suffix += 1
 
 
 def _prep_key_text(key: Any) -> str:
@@ -3642,23 +3758,25 @@ def redact_prep_object(
             ):
                 pair = {}
                 for _key, key_text, item in entries:
+                    unique_key = _unique_prep_key(key_text, pair)
                     if str(key_text).strip().lower() == "value":
-                        pair[key_text] = "[REDACTED]"
+                        pair[unique_key] = "[REDACTED]"
                     else:
-                        pair[key_text] = redact_prep_object(
+                        pair[unique_key] = redact_prep_object(
                             item, _seen=seen, _depth=_depth + 1
                         )
                 return pair
             result = {}
             for key, key_text, item in entries:
+                unique_key = _unique_prep_key(key_text, result)
                 if _credential_key(key):
                     # A secret-named key masks its whole value, whatever its
                     # type: a list/dict under `api_key` used to lose the key
                     # context when the recursion descended into it and
                     # returned the credential unchanged.
-                    result[key_text] = "[REDACTED]"
+                    result[unique_key] = "[REDACTED]"
                 else:
-                    result[key_text] = redact_prep_object(
+                    result[unique_key] = redact_prep_object(
                         item, _seen=seen, _depth=_depth + 1
                     )
             return result
@@ -3670,27 +3788,23 @@ def redact_prep_object(
             return "[CYCLE]"
         seen.add(marker)
         try:
+            header_pair = (
+                len(value) == 2
+                and isinstance(value[0], (str, bytes, bytearray))
+                and _credential_key(_prep_key_text(value[0]))
+            )
             if isinstance(value, list):
-                if (
-                    len(value) == 2
-                    and isinstance(value[0], str)
-                    and isinstance(value[1], str)
-                    and _credential_key(value[0])
-                ):
+                if header_pair:
                     # A header pair names its credential in the first element
-                    # (``["Authorization", "Bearer ..."]``); the value itself
-                    # has no credential-looking key to trigger the dict path.
+                    # (``["Authorization", "Bearer ..."]``, including bytes or
+                    # mixed str/bytes pairs); the value itself has no
+                    # credential-looking key to trigger the dict path.
                     return [value[0], "[REDACTED]"]
                 return [
                     redact_prep_object(item, _seen=seen, _depth=_depth + 1)
                     for item in value
                 ]
-            if (
-                len(value) == 2
-                and isinstance(value[0], str)
-                and isinstance(value[1], str)
-                and _credential_key(value[0])
-            ):
+            if header_pair:
                 return (value[0], "[REDACTED]")
             return tuple(
                 redact_prep_object(item, _seen=seen, _depth=_depth + 1)
@@ -3714,4 +3828,29 @@ def redact_prep_object(
         if isinstance(value, bytearray):
             return bytearray(redacted.encode("utf-8"))
         return redacted
+    if isinstance(value, (set, frozenset)):
+        marker = id(value)
+        if marker in seen:
+            return "[CYCLE]"
+        seen.add(marker)
+        try:
+            return [
+                redact_prep_object(item, _seen=seen, _depth=_depth + 1)
+                for item in value
+            ]
+        finally:
+            seen.discard(marker)
+    if isinstance(value, Path):
+        text = str(value)
+        redacted = _redacted_endpoint_text(text)
+        return redacted if isinstance(redacted, str) and redacted != text else value
+    rendered_repr = _DIAGNOSTIC_CONTROL_RE.sub(" ", repr(value)).strip()
+    redacted_repr = _redacted_endpoint_text(rendered_repr)
+    if redacted_repr != rendered_repr:
+        return redacted_repr
+    rendered_str = str(value)
+    if rendered_str != rendered_repr:
+        redacted_str = _redacted_endpoint_text(rendered_str)
+        if redacted_str != rendered_str:
+            return redacted_str
     return value
