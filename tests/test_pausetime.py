@@ -63,6 +63,57 @@ def _wait_for_marker(path: Path, proc: subprocess.Popen, timeout: float = 10.0) 
         time.sleep(0.005)
     return path.exists()
 
+
+def _wait_for_pid(path: Path, timeout: float = 10.0):
+    """Read the PID a descendant announces in ``path``, allowing the write to finish."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            text = ""
+        if text.isdigit():
+            return int(text)
+        time.sleep(0.005)
+    return None
+
+
+def _process_state(pid: int) -> str:
+    """The Linux ``/proc/<pid>/stat`` state letter, or ``""`` when unknown."""
+    try:
+        raw = Path("/proc/%d/stat" % pid).read_bytes()
+    except OSError:
+        return ""
+    close = raw.rfind(b")")
+    if close < 0:
+        return ""
+    fields = raw[close + 2 :].split()
+    if not fields:
+        return ""
+    return fields[0].decode("ascii", "replace")
+
+
+def _wait_until_stopped(pid: int, timeout: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _process_state(pid) in ("T", "t"):
+            return True
+        time.sleep(0.005)
+    return False
+
+
+def _wrapper_code(child_code: str) -> str:
+    """A supervisor script that waits on one child; it is the watched pid."""
+    return textwrap.dedent(
+        """
+        import subprocess, sys
+        child = subprocess.Popen([sys.executable, "-c", %r])
+        sys.exit(child.wait())
+        """
+        % (child_code,)
+    )
+
+
 @unittest.skipUnless(
     os.name == "posix" and os.path.isdir("/proc") and hasattr(signal, "SIGSTOP"),
     "pause-aware child detection needs Linux /proc and POSIX signals",
@@ -102,6 +153,58 @@ class PauseAwareTimeoutTests(unittest.TestCase):
         finally:
             timer.cancel()
             _reap(proc)
+
+    def _assert_stopped_descendant_does_not_consume_budget(self, depth: int):
+        """The watched process stays alive while a descendant is stopped."""
+        with tempfile.TemporaryDirectory() as directory:
+            pidfile = Path(directory) / "child.pid"
+            leaf_code = textwrap.dedent(
+                """
+                import os, pathlib, signal, time
+                pathlib.Path(%r).write_text(str(os.getpid()))
+                os.kill(os.getpid(), signal.SIGSTOP)
+                time.sleep(0.2)
+                """
+                % (str(pidfile),)
+            )
+            code = leaf_code
+            for _ in range(depth):
+                code = _wrapper_code(code)
+            proc = subprocess.Popen(
+                [PYTHON, "-c", code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            timer = None
+            try:
+                child_pid = _wait_for_pid(pidfile)
+                self.assertIsNotNone(child_pid, "the leaf never announced its pid")
+                self.assertTrue(
+                    _wait_until_stopped(child_pid), "the leaf was never stopped"
+                )
+                timer = threading.Timer(
+                    0.7, os.kill, args=(child_pid, signal.SIGCONT)
+                )
+                timer.start()
+                start = time.monotonic()
+                # A wall-clock wait would expire at 0.4 s inside the pause.
+                self.assertEqual(pausetime.wait(proc, 0.4), 0)
+                self.assertGreaterEqual(time.monotonic() - start, 0.6)
+            finally:
+                if timer is not None:
+                    timer.cancel()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                _reap(proc)
+
+    def test_a_stopped_child_of_the_watched_process_does_not_consume_the_budget(self):
+        self._assert_stopped_descendant_does_not_consume_budget(1)
+
+    def test_a_stopped_deeper_descendant_does_not_consume_the_budget(self):
+        self._assert_stopped_descendant_does_not_consume_budget(2)
 
     def test_a_stopped_child_does_not_consume_the_communicate_budget(self):
         proc = _spawn(
