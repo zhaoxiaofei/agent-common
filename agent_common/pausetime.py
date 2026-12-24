@@ -21,12 +21,15 @@ stdlib would and never kill the process on timeout; the caller's existing
 cleanup path still runs.
 
 Linux exposes a stopped process as state ``T``/``t`` in
-``/proc/<pid>/stat``; that is how a stopped agent is excluded.  A stopped
-orchestrator is detected by the gap between heartbeat samples in
-:class:`ActiveClock`, which also covers ``kill -STOP -<process-group>``.  On
-platforms without ``/proc`` the clock falls back to ordinary monotonic time
-(child-stop exclusion is Linux-only, like the repositories' process-group
-handling).
+``/proc/<pid>/stat``; that is how a stopped agent or a stopped descendant of
+it is excluded.  The consumers often wait on a thin adapter that spawns the
+actual harness (for example ``paper_model_agent.py`` spawning ``dsh``), so
+walking the descendant tree catches a pause of the process doing the work,
+not only a pause of the direct child.  A stopped orchestrator is detected by
+the gap between heartbeat samples in :class:`ActiveClock`, which also covers
+``kill -STOP -<process-group>``.  On platforms without ``/proc`` the clock
+falls back to ordinary monotonic time (child-stop exclusion is Linux-only,
+like the repositories' process-group handling).
 """
 
 from __future__ import annotations
@@ -49,6 +52,15 @@ _PAUSE_GAP_SECONDS = 0.25
 
 #: Linux process states that mean the task is stopped, not merely waiting.
 _STOPPED_STATES = frozenset({"T", "t"})
+
+#: Upper bound on descendants inspected per sample.  A real agent tree is far
+#: smaller; the cap keeps a pathological tree from making every sample walk it.
+_MAX_DESCENDANTS = 4096
+
+#: How often the descendant tree is re-walked.  Reading every descendant at the
+#: 50 Hz sample rate would multiply /proc traffic across parallel agent
+#: sessions; at 10 Hz a pause is still charged at most about 0.1 s.
+_DESCENDANT_SCAN_SECONDS = 0.1
 
 
 def _process_state(pid: Optional[int]) -> Optional[str]:
@@ -77,6 +89,53 @@ def _is_stopped(pid: Optional[int]) -> bool:
     return _process_state(pid) in _STOPPED_STATES
 
 
+def _child_pids(pid: int) -> list:
+    """Return the direct child PIDs of ``pid`` from Linux procfs.
+
+    ``/proc/<pid>/task/<tid>/children`` is per thread, so every task is read:
+    a child can be created by a non-main thread.  A kernel without
+    ``CONFIG_PROC_CHILDREN`` or a vanished process simply contributes no
+    children, leaving the direct-pid check as the fallback.
+    """
+    children = []
+    task_dir = "/proc/%d/task" % int(pid)
+    try:
+        tids = os.listdir(task_dir)
+    except (OSError, ValueError, TypeError):
+        return children
+    for tid in tids:
+        if not tid.isdigit():
+            continue
+        try:
+            with open(task_dir + "/" + tid + "/children", "rb") as handle:
+                raw = handle.read(65536)
+        except (OSError, ValueError, TypeError):
+            continue
+        for token in raw.split():
+            try:
+                child = int(token)
+            except (ValueError, OverflowError):
+                continue
+            if child > 0:
+                children.append(child)
+    return children
+
+
+def _has_stopped_descendant(pid: int) -> bool:
+    """Whether any process below ``pid`` is stopped (state ``T``/``t``)."""
+    pending = _child_pids(pid)
+    seen = set()
+    while pending and len(seen) < _MAX_DESCENDANTS:
+        child = pending.pop()
+        if child in seen:
+            continue
+        seen.add(child)
+        if _is_stopped(child):
+            return True
+        pending.extend(_child_pids(child))
+    return False
+
+
 def _has_exited(proc: Any) -> bool:
     """True when ``proc.poll()`` says the child already finished.
 
@@ -94,14 +153,15 @@ class ActiveClock:
 
     ``ActiveClock`` is for a caller that owns the wait loop (for example GDP's
     heartbeat loop).  The sampler thread keeps a heartbeat so a whole-process
-    ``SIGSTOP`` appears as a gap; when the target pid is stopped, the interval
-    is not charged either.  :func:`wait` and :func:`communicate` use this class
-    internally.
+    ``SIGSTOP`` appears as a gap; when the target pid or any descendant is
+    stopped, the interval is not charged either.  :func:`wait` and
+    :func:`communicate` use this class internally.
 
     Example:
         ``clock = ActiveClock(proc.pid)``; after a 5 s ``kill -STOP`` of the
-        process (or of the whole orchestrator), ``clock.elapsed()`` advances by
-        roughly the running time only, not by those 5 s.
+        process, a harness descendant, or the whole orchestrator,
+        ``clock.elapsed()`` advances by roughly the running time only, not by
+        those 5 s.
 
     Counterexample:
         Do not compare a wall deadline (``time.monotonic() + timeout``) while
@@ -134,6 +194,10 @@ class ActiveClock:
         # Process CPU time is independent evidence that the interpreter kept
         # executing while the sampler thread was starved of the GIL.
         self._last_cpu = time.process_time()
+        # A paused descendant is rare and the tree walk is not free, so it is
+        # refreshed at a bounded rate instead of on every 20 ms sample.
+        self._last_descendant_scan = float("-inf")
+        self._stopped_descendant = False
         self._active = 0.0
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -174,8 +238,14 @@ class ActiveClock:
                     # budget (and could time out the resumed process before its
                     # next line runs).
                     delta = 0.0
-            if self.pid is not None and _is_stopped(self.pid):
-                return
+            if self.pid is not None:
+                if _is_stopped(self.pid):
+                    return
+                if now - self._last_descendant_scan >= _DESCENDANT_SCAN_SECONDS:
+                    self._last_descendant_scan = now
+                    self._stopped_descendant = _has_stopped_descendant(self.pid)
+                if self._stopped_descendant:
+                    return
             self._active += delta
 
     def elapsed(self) -> float:
@@ -237,8 +307,9 @@ def wait(proc: Any, timeout: Optional[float] = None, *, poll: float = DEFAULT_PO
 
     Example:
         ``returncode = pausetime.wait(proc, timeout=600)`` returns 0 after an
-        agent that was ``kill -STOP``ped for two minutes and then resumed; the
-        paused interval did not consume any of the 600 s.
+        agent that was ``kill -STOP``ped for two minutes and then resumed, or
+        after an adapter whose DSH child was stopped; the paused interval did
+        not consume any of the 600 s.
 
     Counterexample:
         Do not use this to poll a process that is meant to be killed on expiry:
@@ -404,7 +475,7 @@ def communicate(
     Example:
         ``out, err = pausetime.communicate(proc, input=prompt, timeout=300)``
         gives the same bytes/text as the stdlib while excluding a deliberate
-        stop of the agent or the orchestrator.
+        stop of the agent, a harness descendant, or the orchestrator.
 
     Counterexample:
         Do not close the process's stdin/stdout/stderr from another thread
