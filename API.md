@@ -442,8 +442,10 @@ out, err = pausetime.communicate(proc, input=prompt, timeout=300)
 Both raise `subprocess.TimeoutExpired` on expiry (never kill the process).  A
 deliberate `kill -STOP`/`kill -CONT` of the agent or of the orchestrator is not
 charged to the budget; the caller keeps its existing process-group cleanup.
-`ActiveClock` exposes the same active-time accounting to a caller-owned loop
-such as GDP's heartbeat loop.
+"Agent" means the watched process and its descendants: a pause of the harness a
+thin adapter spawns (for example DSH under `paper_model_agent.py`) also stops
+the budget, not only a stop of the direct child.  `ActiveClock` exposes the same
+active-time accounting to a caller-owned loop such as GDP's heartbeat loop.
 
 Counterexample: do not compare `time.monotonic()` against a budget after
 `SIGSTOP`; the wall clock advances while the process is stopped.  Also pass
