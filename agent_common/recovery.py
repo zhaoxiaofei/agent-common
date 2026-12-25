@@ -577,6 +577,22 @@ def format_diagnostic(tier: Any, code: Any, message: str) -> str:
 _MAX_REDACT_DEPTH = 64
 
 
+def _safe_repr(value: Any) -> str:
+    """``repr(value)`` for diagnostic redaction, never raising on hostile objects."""
+    try:
+        return repr(value)
+    except Exception:  # noqa: BLE001 - hostile __repr__ must not abort records
+        return "<unprintable>"
+
+
+def _safe_str(value: Any) -> str:
+    """``str(value)`` for diagnostic redaction, never raising on hostile objects."""
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001 - hostile __str__ must not abort records
+        return "<unprintable>"
+
+
 def _redacted_key_text(key: Any) -> str:
     """A mapping key as text for the credential predicate.
 
@@ -585,7 +601,7 @@ def _redacted_key_text(key: Any) -> str:
     """
     if isinstance(key, (bytes, bytearray)):
         return bytes(key).decode("utf-8", "replace")
-    return str(key)
+    return _safe_str(key)
 
 
 def _is_counter_value(value: Any) -> bool:
@@ -635,9 +651,11 @@ def _redacted_mapping_key(key: Any) -> Any:
             return key
         encoded = redacted.encode("utf-8", "replace")
         return bytearray(encoded) if isinstance(key, bytearray) else encoded
-    text = str(key)
+    text = _safe_str(key)
     redacted = redact_text(_redact_url(text))
-    return redacted if redacted != text else key
+    if redacted != text or text == "<unprintable>":
+        return redacted
+    return key
 
 
 def _deduplicated_mapping_key(key: Any, result: Mapping[str, Any]) -> Any:
@@ -649,7 +667,7 @@ def _deduplicated_mapping_key(key: Any, result: Mapping[str, Any]) -> Any:
         is_bytes = True
         as_bytearray = isinstance(key, bytearray)
     else:
-        text = str(key)
+        text = _safe_str(key)
         is_bytes = False
         as_bytearray = False
     suffix = 2
@@ -769,15 +787,19 @@ def redact_value(
     # some shapes); scan both forms here so an exception/custom object carrying
     # a credential cannot reach the journal verbatim.  Harmless objects keep
     # their original type.
-    rendered_repr = _one_line(repr(value))
+    rendered_repr = _one_line(_safe_repr(value))
     redacted_repr = redact_text(_redact_url(rendered_repr))
     if redacted_repr != rendered_repr:
         return redacted_repr
-    rendered_str = str(value)
+    rendered_str = _safe_str(value)
     if rendered_str != rendered_repr:
         redacted_str = redact_text(_redact_url(rendered_str))
         if redacted_str != rendered_str:
             return redacted_str
+    if rendered_repr == "<unprintable>":
+        # A hostile object whose repr/str raised cannot be rendered safely;
+        # return the redacted placeholder instead of propagating the exception.
+        return redacted_repr
     return value
 
 
@@ -1252,7 +1274,7 @@ def _json_safe(value: Any, _seen: Optional[set] = None, _depth: int = 0) -> Any:
         seen.add(marker)
         try:
             return {
-                redact_text(_redact_url(str(key))): _json_safe(
+                redact_text(_redact_url(_safe_str(key))): _json_safe(
                     item, seen, _depth + 1
                 )
                 for key, item in value.items()
@@ -1270,7 +1292,7 @@ def _json_safe(value: Any, _seen: Optional[set] = None, _depth: int = 0) -> Any:
             seen.discard(marker)
     if isinstance(value, Path):
         return redact_text(_redact_url(str(value)))
-    return redact_text(_redact_url(_one_line(repr(value))))
+    return redact_text(_redact_url(_one_line(_safe_repr(value))))
 
 
 class RecoveryJournal:
@@ -1400,8 +1422,17 @@ class RecoveryJournal:
                         "metadata": previous.get("metadata"),
                     }
                 )
+                superseded_path = self.directory / "run.superseded.json"
+                suffix = 2
+                while superseded_path.exists():
+                    # A reused journal directory can supersede several runs; a
+                    # single fixed filename lost every manifest but the latest.
+                    superseded_path = (
+                        self.directory / ("run.superseded-%d.json" % suffix)
+                    )
+                    suffix += 1
                 _atomic_write_text(
-                    self.directory / "run.superseded.json",
+                    superseded_path,
                     json.dumps(
                         _json_safe(superseded),
                         indent=2,
@@ -1748,6 +1779,11 @@ class RecoveryJournal:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
+            # Track the occurrence index within this file: two identical
+            # lines without an event_id in the SAME file are distinct records,
+            # while the same line in the fallback mirror still deduplicates by
+            # its occurrence index across files.
+            line_counts: Dict[str, int] = {}
             for line_number, line in enumerate(text.splitlines()):
                 try:
                     entry = json.loads(line)
@@ -1761,9 +1797,9 @@ class RecoveryJournal:
                     if event_id:
                         seen.setdefault(event_id, entry)
                     else:
-                        # A hand-written line without an event_id still merges
-                        # across the primary/fallback mirror of the same record.
-                        seen[line] = entry
+                        occurrence = line_counts.get(line, 0)
+                        line_counts[line] = occurrence + 1
+                        seen.setdefault(("line", line, occurrence), entry)
         return sorted(
             seen.values(),
             key=lambda item: (record_sequence(item), str(item.get("event_id") or "")),
@@ -2415,6 +2451,7 @@ class RecoveryController:
                     attempt=attempt,
                     max_attempts=max_attempts,
                     fallback=fallback_description if fallback is not None else "",
+                    omissions=omissions,
                     affected_outputs=affected_outputs,
                     remaining_uncertainty=remaining_uncertainty,
                     validation=validation,

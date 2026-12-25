@@ -246,8 +246,9 @@ class AnswerProblem:
     ``kind`` is one of the ``ANSWER_*`` constants, ``message`` is a self-contained
     one-line explanation (it names the budget, the reasoning size and the retry
     advice, so a journal reader does not need the JSON stream), and
-    ``retry_effort`` is the effort to retry at, or ``None`` when retrying cannot
-    help.  ``ok`` is true only for ``ANSWER_OK``.
+    ``retry_effort`` is the effort to retry at, or ``None`` when no effort
+    level was supplied or retrying cannot help.  ``ok`` is true only for
+    ``ANSWER_OK``.
 
     Example:
         A choice with ``finish_reason="stop"`` and ``"text"`` content classifies as
@@ -255,7 +256,8 @@ class AnswerProblem:
 
     Counterexample:
         Do not treat ``retry_effort=None`` as "retry at the same level"; it means no
-        lower level exists, and the caller must surface the failure.
+        lower level exists (or no effort was supplied), and the caller must
+        surface the failure.
     """
 
     __slots__ = ("kind", "message", "retry_effort")

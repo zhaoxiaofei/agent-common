@@ -314,7 +314,7 @@ retry decision should be made on: `ANSWER_OK`, `ANSWER_REASONING_STARVED` (the
 provider spent the budget on its reasoning channel and returned nothing),
 `ANSWER_TRUNCATED`, `ANSWER_EMPTY` or `ANSWER_UNFINISHED`, each with a
 self-contained message and the effort to retry at (`retry_effort`, or `None`
-when the ladder is exhausted).
+when the ladder is exhausted or no effort level was supplied).
 
 ```python
 problem = chat.classify_answer(choice, budget, effort="medium")

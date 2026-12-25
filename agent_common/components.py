@@ -49,6 +49,13 @@ MANIFEST_NAME = "repo-commits.json"
 _GIT_TIMEOUT = 20.0
 
 
+def _safe_git_text(value: str) -> str:
+    """Credential-free text for a git error message."""
+    from . import redaction as _redaction
+
+    return _redaction._redact_value_text(str(value))
+
+
 def _git(path: Path, *args: str) -> str:
     """Run one read-only git command in ``path``; raise ConfigError on failure."""
     try:
@@ -63,12 +70,28 @@ def _git(path: Path, *args: str) -> str:
     except subprocess.TimeoutExpired:
         raise config_error(
             "git %s in %s did not finish within %.0fs"
-            % (" ".join(args), path, _GIT_TIMEOUT)
+            % (_safe_git_text(" ".join(args)), _safe_git_text(str(path)), _GIT_TIMEOUT)
+        ) from None
+    except OSError as exc:
+        # ``subprocess.run`` raises OSError subclasses (PermissionError when the
+        # binary is not executable, ENOEXEC, ...); the documented contract is
+        # ConfigError on any git failure, and the message must stay credential-free.
+        raise config_error(
+            "git %s failed in %s: %s"
+            % (
+                _safe_git_text(" ".join(args)),
+                _safe_git_text(str(path)),
+                _safe_git_text(str(exc)),
+            )
         ) from None
     if completed.returncode != 0:
         raise config_error(
             "git %s failed in %s: %s"
-            % (" ".join(args), path, (completed.stderr or completed.stdout).strip()[:300])
+            % (
+                _safe_git_text(" ".join(args)),
+                _safe_git_text(str(path)),
+                _safe_git_text((completed.stderr or completed.stdout).strip()[:300]),
+            )
         )
     return completed.stdout
 

@@ -3598,5 +3598,427 @@ class ProxyComponentRecoveryWaveTests(unittest.TestCase):
             )
 
 
+
+class VerifiedFindingsWave20261225Tests(unittest.TestCase):
+    """Regression tests for the 25 verified 2026-12-25 findings."""
+
+    def test_turn_end_string_error_is_classified_and_retryable(self):
+        for error, kind in (
+            ("transport failed", dsh_events.FAILURE_TRANSPORT),
+            ("HTTP 503 service unavailable", dsh_events.FAILURE_CAPACITY),
+            (123, dsh_events.FAILURE_UNKNOWN),
+        ):
+            with self.subTest(error=error):
+                failure = dsh_events.classify_turn_end(
+                    {
+                        "type": "turn_end",
+                        "status": "error",
+                        "reason": {"kind": "error", "error": error},
+                    }
+                )
+                self.assertEqual(failure.kind, kind)
+                if isinstance(error, str):
+                    self.assertIn(str(error), failure.message)
+                self.assertEqual(failure.retryable, kind in dsh_events.RETRYABLE_FAILURES)
+
+    def test_run_with_recovery_keeps_caller_omissions_without_fallback(self):
+        controller = recovery.RecoveryController(run_id="r", logger=lambda line: None)
+        diagnostic = recovery.Diagnostic(
+            recovery.TIER_ERROR, "X", "op", "boom"
+        )
+
+        def fail(_attempt):
+            raise RuntimeError("failed")
+
+        result = controller.run_with_recovery(
+            diagnostic,
+            "retry",
+            fail,
+            max_attempts=1,
+            omissions=["skipped the widget"],
+            affected_outputs=["out.md"],
+            validation="none",
+        )
+        self.assertEqual(result.record.outcome, "exhausted")
+        self.assertEqual(result.record.omissions, ["skipped the widget"])
+        self.assertNotIn("exhausted result without omissions", recovery.audit_gaps(result.record))
+
+    def test_compaction_proxy_target_never_returns_raw_credentials(self):
+        selection = model_runtime.resolve_agent_selection(
+            harness="dsh", model="dots3-note-preview"
+        )
+        for raw in (
+            "https://user:pw@[bad/v1",
+            "ftp://user:pw@host/v1",
+            "https://api_key=SECRET/v1",
+            "https://api%5Fkey=SECRET/v1",
+        ):
+            with self.subTest(raw=raw):
+                target = proxy.compaction_proxy_target(
+                    selection, base_url_override=raw
+                )
+                self.assertNotIn("pw", target)
+                self.assertNotIn("SECRET", target)
+                self.assertNotEqual(target, raw)
+
+    def test_authority_credential_assignments_are_never_hostless(self):
+        for raw in (
+            "https://api_key=SECRET/v1",
+            "https://api_key:SECRET/v1",
+            "https://api_key=SECRET:8080/v1",
+            "https://api%5Fkey=SECRET/v1",
+            "https://api%5Fkey:SECRET/v1",
+            "https://api_key%3ASECRET/v1",
+        ):
+            with self.subTest(raw=raw):
+                self.assertTrue(endpoint.endpoint_credentials(raw))
+                redacted = endpoint.redact_endpoint_url(raw)
+                self.assertNotIn("SECRET", redacted)
+                self.assertNotIn(":///", redacted)
+                safe, secret = endpoint.split_endpoint_credentials(raw)
+                self.assertNotIn("SECRET", safe)
+                self.assertNotIn(":///", safe)
+                if "api_key=SECRET:8080" in raw:
+                    self.assertIn("SECRET:8080", secret)
+                else:
+                    self.assertIn("SECRET", secret)
+                with self.assertRaises(model_runtime.ConfigError) as caught:
+                    endpoint.endpoint_base(raw)
+                self.assertNotIn("SECRET", str(caught.exception))
+
+    def test_percent_encoded_authority_keys_are_detected_everywhere(self):
+        for raw in ("https://api%5Fkey:SECRET/v1", "https://api_key%3ASECRET/v1"):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    endpoint.endpoint_credentials(raw),
+                    "authority carries a credential",
+                )
+                self.assertNotIn("SECRET", recovery.redact_text(raw))
+                with self.assertRaises(ValueError):
+                    llm_retry._overlay_base_url(raw)
+                with self.assertRaises(ValueError):
+                    llm_retry.RetryProxy(raw)
+
+    def test_overlay_and_retry_proxy_reject_authority_credentials(self):
+        for raw in (
+            "https://api_key=SECRET/v1",
+            "https://api%5Fkey=SECRET/v1",
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError) as overlay_error:
+                    llm_retry.dots_dsh_overlay(
+                        model="m",
+                        base_url=raw,
+                        context_window=100,
+                        max_tokens=10,
+                    )
+                self.assertNotIn("SECRET", str(overlay_error.exception))
+                with self.assertRaises(ValueError) as proxy_error:
+                    llm_retry.RetryProxy(raw)
+                self.assertNotIn("SECRET", str(proxy_error.exception))
+
+    def test_invalid_port_errors_do_not_echo_credential_spelling(self):
+        for raw in (
+            "https://host:SECRET/v1",
+            "https://auth:SECRET/v1",
+            "https://host:api_key=SECRET/v1",
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError) as proxy_error:
+                    llm_retry.RetryProxy(raw)
+                self.assertNotIn("SECRET", str(proxy_error.exception))
+                self.assertNotIn("SECRET", endpoint.redact_endpoint_url(raw))
+                safe, _secret = endpoint.split_endpoint_credentials(raw)
+                self.assertNotIn("SECRET", safe)
+                with self.assertRaises(model_runtime.ConfigError) as endpoint_error:
+                    endpoint.endpoint_base(raw)
+                self.assertNotIn("SECRET", str(endpoint_error.exception))
+
+    def test_three_starts_keep_every_superseded_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "rec"
+            for index in (1, 2, 3):
+                journal = recovery.RecoveryJournal(root, "run%d" % index)
+                journal.start()
+                journal.finalize("completed", summary={"index": index})
+            superseded = sorted(
+                json.loads(path.read_text(encoding="utf-8"))["run_id"]
+                for path in root.glob("run.superseded*.json")
+            )
+            self.assertEqual(superseded, ["run1", "run2"])
+
+    def test_identical_no_event_id_lines_in_same_file_survive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            line = '{"sequence": 1, "x": "a"}'
+            (root / "recovery.jsonl").write_text(
+                line + "\n" + line + "\n", encoding="utf-8"
+            )
+            journal = recovery.RecoveryJournal(root, "r")
+            self.assertEqual(len(journal.records()), 2)
+
+    def test_short_mixed_case_basic_token_is_redacted(self):
+        self.assertEqual(recovery.redact_text("Basic dXNlcjpwYXNz"), "Basic <redacted>")
+        self.assertEqual(recovery.redact_text("Bearer dXNlcjpwYXNz"), "Bearer <redacted>")
+        for text in ("Basic abcdefgh", "Basic Authentication failed"):
+            with self.subTest(text=text):
+                self.assertEqual(recovery.redact_text(text), text)
+
+    def test_backslash_escaped_url_credentials_are_redacted_everywhere(self):
+        escaped = r"https:\/\/user:pw@host\/v1"
+        for value in (
+            recovery.redact_text("log " + escaped),
+            endpoint.redact_endpoint_url(escaped),
+            model_runtime._redacted_endpoint_text(escaped),
+        ):
+            self.assertNotIn("pw", value)
+        safe, secret = endpoint.split_endpoint_credentials(escaped)
+        self.assertEqual(safe, "https://host/v1")
+        self.assertNotIn("pw", safe)
+        self.assertEqual(secret, "pw")
+        with self.assertRaises(ValueError) as caught:
+            model_runtime.agent_model_choice(escaped)
+        self.assertNotIn("pw", str(caught.exception))
+
+    def test_bare_credential_query_and_fragment_parameters_are_removed(self):
+        for raw, expected in (
+            ("https://host/v1?api_key", "https://host/v1"),
+            ("https://host/v1#api_key", "https://host/v1"),
+        ):
+            with self.subTest(raw=raw):
+                safe, secret = endpoint.split_endpoint_credentials(raw)
+                self.assertEqual(safe, expected)
+                self.assertEqual(secret, "")
+                self.assertTrue(endpoint.endpoint_credentials(raw))
+        self.assertEqual(
+            endpoint.split_endpoint_credentials("https://host/v1?flag"),
+            ("https://host/v1?flag", ""),
+        )
+
+    def test_one_slash_url_preserves_its_scheme(self):
+        raw = "http:/user:pw@host/v1"
+        self.assertEqual(endpoint._safe_endpoint_text(raw), "http://host/v1")
+        self.assertEqual(endpoint.redact_endpoint_url(raw), "http://host/v1")
+        self.assertEqual(
+            endpoint.split_endpoint_credentials(raw), ("http://host/v1", "pw")
+        )
+        self.assertEqual(endpoint.endpoint_base(raw), "http://host/v1")
+
+    def test_padded_or_invalid_dots_policy_strings_are_rejected(self):
+        for field, value in (
+            ("regular_api_key_env", " DOTS_API_KEY "),
+            ("compaction_api_key_env", "DOTS API"),
+            ("compaction_provider", " dots "),
+            ("compaction_provider_label", " label "),
+            ("compaction_api_key_aliases", [" DOTS_KEY "]),
+            ("compaction_api_key_aliases", ["bad:name"]),
+        ):
+            with self.subTest(field=field, value=value):
+                policy = llm_retry.load_policy()
+                policy["dots"][field] = value
+                with self.assertRaises(ValueError):
+                    llm_retry._merge_policy(policy)
+
+    def test_content_length_requires_ascii_decimal_spelling(self):
+        for raw in ("+5", "1_0", " 5 ", "-1", "5\n"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    llm_retry._declared_content_length(
+                        {"Content-Length": raw}
+                    )
+
+                class Response:
+                    headers = {"Content-Length": raw}
+
+                self.assertIsNone(llm_retry._declared_response_length(Response()))
+        self.assertEqual(
+            llm_retry._declared_content_length({"Content-Length": "5"}), 5
+        )
+
+    def test_prep_proxy_rejects_invalid_upstream_content_length(self):
+        class BadLength(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *args):  # noqa: A003 - stdlib name
+                return
+
+            def do_GET(self):  # noqa: N802 - stdlib name
+                self.send_response(200)
+                self.send_header(
+                    "Content-Length", "abc" if "bad" in self.path else "-1"
+                )
+                self.end_headers()
+                self.wfile.write(b"hello")
+
+        upstream = _start_server(BadLength)
+        base, error = proxy.start_prep_proxy(
+            "http://127.0.0.1:%d/v1" % upstream.server_address[1], {}
+        )
+        self.assertEqual(error, "")
+        try:
+            for path in ("/v1/badcl", "/v1/negcl"):
+                with self.subTest(path=path):
+                    connection = http.client.HTTPConnection(
+                        "127.0.0.1", int(base.split(":")[2].split("/")[0]), timeout=5
+                    )
+                    connection.request("GET", path)
+                    response = connection.getresponse()
+                    body = response.read()
+                    connection.close()
+                    self.assertEqual(response.status, 502)
+                    self.assertIn(b"invalid Content-Length", body)
+        finally:
+            proxy.stop_prep_proxy(base)
+            _stop_server(upstream)
+
+    def test_git_non_missing_oserror_becomes_config_error(self):
+        from agent_common.errors import ConfigError
+
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(
+                components.subprocess, "run", side_effect=PermissionError("denied")
+            ):
+                with self.assertRaises(Exception) as caught:
+                    components.is_git_work_tree(Path(directory))
+                self.assertIsInstance(caught.exception, ConfigError)
+
+    def test_run_named_prefixes_cover_non_dated_spellings(self):
+        import check_test_growth
+
+        for name in (
+            "test_fix_bugs_verified_new.py",
+            "test_fix_bugs_verified_2026-12-25.py",
+            "test_agent_common_fix_bugs_new.py",
+        ):
+            self.assertTrue(check_test_growth.is_run_named(Path(name)))
+        self.assertFalse(
+            check_test_growth.is_run_named(Path("test_fix_bugs_regressions.py"))
+        )
+
+    def test_readme_documents_off_omission_and_catalog_checker_contract(self):
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("except\n`none`/`off`, which disables effort selection", readme)
+        self.assertNotIn("`check_model_catalog.py` pins it", readme)
+        self.assertIn("it does not pin a particular level value", readme)
+
+    def test_shared_query_sanitizer_preserves_spelling_across_modules(self):
+        url = "https://h/v1?path=/&api_key=SECRET"
+        self.assertEqual(model_runtime._non_secret_query(url), "path=/")
+        self.assertEqual(llm_retry._overlay_base_url(url), "https://h/v1?path=/")
+        self.assertEqual(
+            endpoint.split_endpoint_credentials(url)[0], "https://h/v1?path=/"
+        )
+        self.assertEqual(
+            redaction._sanitize_query(
+                "path=/&api_key=SECRET", endpoint._credential_key
+            ),
+            "path=/",
+        )
+        base, error = proxy.start_prep_proxy("https://h/v1?path=/", {})
+        self.assertEqual(error, "")
+        try:
+            servers = list(llm_retry._PROXY_REGISTRY.targets(kind="prep"))
+            self.assertIn("path=/", [getattr(s, "target_query", "") for s in servers])
+        finally:
+            proxy.stop_prep_proxy(base)
+
+    def test_hostile_repr_does_not_abort_diagnostic_records(self):
+        class Hostile:
+            def __repr__(self):
+                raise RuntimeError("boom")
+
+            def __str__(self):
+                raise RuntimeError("boom")
+
+        self.assertEqual(
+            recovery.redact_value({"k": Hostile()}), {"k": "<unprintable>"}
+        )
+        self.assertEqual(
+            recovery._json_safe({"k": Hostile()}), {"k": "<unprintable>"}
+        )
+        record = recovery.RecoveryRecord(
+            run_id="r",
+            event_id="e",
+            timestamp="t",
+            sequence=1,
+            code="X",
+            tier=3,
+            operation="op",
+            failure="f",
+            recovery_action="a",
+            context={"k": Hostile()},
+        )
+        self.assertIn("<unprintable>", json.dumps(record.to_dict()))
+
+    def test_api_md_documents_retry_effort_none_for_absent_effort(self):
+        api = (Path(__file__).resolve().parents[1] / "API.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("or no effort level was supplied", api)
+        self.assertIsNone(
+            chat.classify_answer(
+                {"finish_reason": "stop", "message": {"content": ""}}, 100
+            ).retry_effort
+        )
+
+    def test_effective_agent_model_ignores_option_as_model_value(self):
+        record = model_runtime.effective_agent_model(
+            ["dsh", "--profile", "headless", "--model", "--json"]
+        )
+        self.assertIsNone(record["name"])
+        self.assertEqual(record["source"], "dsh profile")
+
+    def test_embedded_bearer_query_and_fragment_secret_is_extracted(self):
+        for url, safe_expected in (
+            (
+                "https://h/v1?q=Bearer%20SECRET",
+                "https://h/v1?q=Bearer+%3Credacted%3E",
+            ),
+            (
+                "https://h/v1#q=Bearer%20SECRET",
+                "https://h/v1#q=Bearer+%3Credacted%3E",
+            ),
+        ):
+            with self.subTest(url=url):
+                safe, secret = endpoint.split_endpoint_credentials(url)
+                self.assertEqual(safe, safe_expected)
+                self.assertEqual(secret, "Bearer SECRET")
+
+    def test_one_slash_normalization_preserves_opaque_and_file_uris(self):
+        for raw in (
+            "mailto:/alice@example.com",
+            "urn:/isbn:123",
+            "file:/tmp/foo",
+            "C:/foo/bar",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(endpoint.endpoint_credentials(raw), "")
+                self.assertEqual(endpoint._safe_endpoint_text(raw), raw)
+                self.assertEqual(endpoint.redact_endpoint_url(raw), raw)
+                self.assertEqual(
+                    endpoint.split_endpoint_credentials(raw), (raw, "")
+                )
+
+    def test_generic_url_redactor_masks_credential_shaped_invalid_ports(self):
+        for raw in (
+            "https://host:SECRET/v1",
+            "https://auth:SECRET/v1",
+            "https://host:api_key=SECRET/v1",
+        ):
+            with self.subTest(raw=raw):
+                self.assertNotIn("SECRET", recovery.redact_text(raw))
+                self.assertNotIn(
+                    "SECRET",
+                    redaction._redact_value_text(
+                        raw, endpoint._credential_key, endpoint._authorization_key
+                    ),
+                )
+        for raw in ("https://host:8080/v1", "https://host:bad/v1"):
+            with self.subTest(raw=raw):
+                self.assertEqual(recovery.redact_text(raw), raw)
+
+
 if __name__ == "__main__":
     unittest.main()

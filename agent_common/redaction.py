@@ -562,6 +562,13 @@ def _redact_bearer_token(match: "re.Match[str]", key_predicate=None) -> str:
     prose_word = token.isalpha() and token.islower()
     if match.group(1).lower() == "bearer" and not prose_word:
         return "%s <redacted>" % match.group(1)
+    if match.group(1).lower() == "basic" and not (
+        prose_word or (token.isalpha() and token.istitle())
+    ):
+        # A short mixed-case base64 token (``Basic dXNlcjpwYXNz``) is a
+        # credential even without digits/punctuation; keep ordinary lowercase
+        # or title-case prose words readable.
+        return "%s <redacted>" % match.group(1)
     credential_shaped = (
         any(not character.isalnum() for character in token)
         or any(character.isdigit() for character in token)
@@ -794,6 +801,293 @@ def _redact_path_credentials(path: str, key_predicate=None, auth_predicate=None)
     return _redact_path_and_extract(path, key_predicate, auth_predicate)[0]
 
 
+#: A JSON-escaped URL delimiter (``https:\/\/``) is not matched by the URL
+#: scanners until its escaped slashes are normalised.
+_JSON_URL_ESCAPE_HINT_RE = re.compile(
+    r"(?i)[A-Za-z][A-Za-z0-9+.\-]*:\\+/"
+)
+
+
+def _normalize_url_escapes(text: Any) -> str:
+    r"""Normalise JSON-style ``\/`` URL delimiters for credential scanning."""
+    value = str(text or "")
+    if "\\/" not in value or not _JSON_URL_ESCAPE_HINT_RE.search(value):
+        return value
+    return re.sub(r"\\+/", "/", value)
+
+
+def _invalid_port_is_credential_shaped(
+    authority: str, authority_reason: str = ""
+) -> bool:
+    """Whether a non-numeric port spelling looks like a credential.
+
+    A valid numeric port and a plain lowercase word (``host:bad``) are
+    diagnostic spellings, not secrets; mixed-case, digit-bearing or
+    punctuation-bearing invalid ports (``host:SECRET``) are masked.
+    """
+    if authority_reason:
+        return True
+    _host, separator, port_text = str(authority or "").rpartition(":")
+    if not separator or not port_text:
+        return False
+    if port_text.isascii() and port_text.isdigit():
+        return False
+    return not (port_text.isalpha() and port_text.islower())
+
+
+def _authority_credential_reason(
+    authority: str,
+    *,
+    key_predicate=None,
+    auth_predicate=None,
+    userinfo_hint: bool = False,
+) -> str:
+    """Why an authority is credential-shaped, or ``""``.
+
+    The authority is percent-decoded (bounded) before matching, so an encoded
+    key (``api%5Fkey=SECRET``) or encoded colon (``api_key%3ASECRET``) cannot
+    bypass the predicate.  A legitimate ``host:port`` such as ``auth:8080`` is
+    preserved.
+    """
+    key_pred = _key_predicate(key_predicate)
+    auth_pred = _auth_predicate(auth_predicate)
+    raw = str(authority or "")
+    if not raw:
+        return ""
+    if "@" in raw:
+        return "userinfo"
+    decoded = _decode_repeated(raw)
+    candidates = [raw]
+    if decoded is None:
+        return "authority carries a credential"
+    if decoded != raw:
+        candidates.append(decoded)
+    for candidate in candidates:
+        if "@" in candidate:
+            return "userinfo"
+        if "=" in candidate:
+            key_part, _separator, _value = candidate.partition("=")
+            if key_pred(key_part) or auth_pred(key_part):
+                return "authority carries a credential"
+            _cleaned, found = _replace_assignments(
+                candidate,
+                key_pred,
+                auth_pred,
+                replacement="",
+                collect=True,
+            )
+            if found or _redact_path_credentials(
+                "/" + candidate, key_pred, auth_pred
+            ) != "/" + candidate:
+                return "authority carries a credential"
+        if ":" in candidate and not candidate.startswith("["):
+            first_host, first_sep, first_rest = candidate.partition(":")
+            host_part, _sep, port_text = candidate.rpartition(":")
+            if first_sep and not (
+                first_rest.isascii() and first_rest.isdigit()
+            ):
+                if key_pred(first_host) or auth_pred(first_host):
+                    return "authority carries a credential"
+            if host_part and not (
+                port_text.isascii() and port_text.isdigit()
+            ):
+                if key_pred(host_part) or auth_pred(host_part):
+                    return "authority carries a credential"
+                if userinfo_hint:
+                    return "userinfo"
+    return ""
+
+
+def _scrub_authority(
+    authority: str,
+    *,
+    key_predicate=None,
+    auth_predicate=None,
+    extract: bool = False,
+    userinfo_hint: bool = False,
+) -> Tuple[str, List[str]]:
+    """Remove credential userinfo/assignments from one URL authority."""
+    key_pred = _key_predicate(key_predicate)
+    auth_pred = _auth_predicate(auth_predicate)
+    text = str(authority or "")
+    secrets: List[str] = []
+    if "@" in text:
+        userinfo, _at, text = text.rpartition("@")
+        if extract and userinfo:
+            user, separator, password = userinfo.partition(":")
+            secret = password if separator else userinfo
+            if secret:
+                secrets.append(urllib.parse.unquote(secret))
+    if not text:
+        return text, secrets
+    decoded = _decode_repeated(text)
+    if decoded is None:
+        if extract:
+            secrets.append(urllib.parse.unquote(text))
+        return "", secrets
+    if "=" in decoded:
+        key_part, _separator, value_part = decoded.partition("=")
+        if key_pred(key_part) or auth_pred(key_part):
+            if extract and value_part:
+                secrets.append(urllib.parse.unquote(value_part))
+            return "", secrets
+        cleaned_decoded, found = _replace_assignments(
+            decoded,
+            key_pred,
+            auth_pred,
+            replacement="",
+            collect=True,
+        )
+        if found or cleaned_decoded != decoded:
+            if extract:
+                secrets.extend(item for item in found if item)
+            if cleaned_decoded.endswith(":"):
+                cleaned_decoded = cleaned_decoded[:-1]
+            if cleaned_decoded.startswith(":"):
+                cleaned_decoded = cleaned_decoded[1:]
+            if not cleaned_decoded:
+                return "", secrets
+            text = cleaned_decoded
+    for candidate in (text, decoded):
+        if ":" not in candidate or candidate.startswith("["):
+            continue
+        first_host, first_sep, first_rest = candidate.partition(":")
+        host_part, _sep, port_text = candidate.rpartition(":")
+        if first_sep and not (
+            first_rest.isascii() and first_rest.isdigit()
+        ) and (key_pred(first_host) or auth_pred(first_host)):
+            if extract and first_rest:
+                secrets.append(urllib.parse.unquote(first_rest))
+            return "", secrets
+        if host_part and not (
+            port_text.isascii() and port_text.isdigit()
+        ) and (
+            key_pred(host_part) or auth_pred(host_part) or userinfo_hint
+        ):
+            if extract:
+                user, separator, password = candidate.partition(":")
+                secret = password if separator else user
+                if secret:
+                    secrets.append(urllib.parse.unquote(secret))
+            return "", secrets
+    return text, secrets
+
+
+def _sanitize_query_component(
+    component: str,
+    key_predicate=None,
+    auth_predicate=None,
+) -> Tuple[bool, str, List[str]]:
+    """Remove/redact query or fragment parameters carrying credentials.
+
+    Returns ``(changed, sanitized, extracted_secrets)``.  Non-secret pieces
+    keep their original spelling and order; a component without any delimiter
+    is scanned for a bare credential-named token and encoded assignments.
+    """
+    key_pred = _key_predicate(key_predicate)
+    auth_pred = _auth_predicate(auth_predicate)
+    text = str(component or "")
+    secrets: List[str] = []
+    if not text:
+        return False, text, secrets
+    if not any(separator in text for separator in ("=", "&", ";")):
+        pairs = query_pairs(text)
+        if len(pairs) == 1 and not pairs[0][1]:
+            key = pairs[0][0]
+            decoded_key = _decode_repeated(key)
+            if (
+                decoded_key is None
+                or key_pred(key)
+                or key_pred(decoded_key)
+                or auth_pred(key)
+                or auth_pred(decoded_key)
+            ):
+                return True, "", secrets
+        scrubbed = _redact_value_text(text, key_pred, auth_pred)
+        if scrubbed == text:
+            return False, text, secrets
+        decoded = _decode_repeated(text)
+        if decoded is not None:
+            _cleaned, found = _replace_assignments(
+                decoded, key_pred, auth_pred, replacement="", collect=True
+            )
+            secrets.extend(item for item in found if item)
+        return True, scrubbed, secrets
+    pieces = re.split(r"[&;]", text)
+    kept: List[str] = []
+    changed = False
+    for piece in pieces:
+        if not piece:
+            continue
+        pairs = query_pairs(piece)
+        if not pairs:
+            scrubbed = _redact_value_text(piece, key_pred, auth_pred)
+            if scrubbed != piece:
+                changed = True
+                kept.append(scrubbed)
+            else:
+                kept.append(piece)
+            continue
+        piece_pairs: List[Tuple[str, str]] = []
+        piece_changed = False
+        for key, value in pairs:
+            decoded_key = _decode_repeated(key)
+            decoded_value = _decode_repeated(value)
+            if (
+                decoded_key is None
+                or decoded_value is None
+                or key_pred(key)
+                or key_pred(decoded_key)
+                or auth_pred(key)
+                or auth_pred(decoded_key)
+            ):
+                changed = True
+                piece_changed = True
+                if decoded_key is None or decoded_value is None:
+                    if value:
+                        secrets.append(value)
+                elif value:
+                    secrets.append(decoded_value or value)
+                continue
+            redacted_key = _redact_value_text(key, key_pred, auth_pred)
+            if redacted_key != key:
+                changed = True
+                piece_changed = True
+                if key:
+                    secrets.append(key)
+                continue
+            redacted_value = _redact_value_text(value, key_pred, auth_pred)
+            if redacted_value != value:
+                changed = True
+                piece_changed = True
+                _cleaned, found = _replace_assignments(
+                    decoded_value or value,
+                    key_pred,
+                    auth_pred,
+                    replacement="",
+                    collect=True,
+                )
+                secrets.extend(item for item in found if item)
+                piece_pairs.append((redacted_key, redacted_value))
+            else:
+                piece_pairs.append((key, value))
+        if not piece_changed:
+            kept.append(piece)
+        elif piece_pairs:
+            kept.append(urllib.parse.urlencode(piece_pairs))
+    return changed, "&".join(kept), secrets
+
+
+def _sanitize_query(
+    query: str, key_predicate=None, auth_predicate=None
+) -> str:
+    """The credential-free query string, preserving kept parameter spelling."""
+    _changed, sanitized, _secrets = _sanitize_query_component(
+        str(query or ""), key_predicate, auth_predicate
+    )
+    return sanitized
+
+
 def _redact_value_text(
     value: Any, key_predicate=None, auth_predicate=None, _depth: int = 0
 ) -> str:
@@ -801,6 +1095,14 @@ def _redact_value_text(
     text = str(value)
     if _depth > 4:
         return "<redacted>" if _decode_repeated(text) is None else text
+    normalized = _normalize_url_escapes(text)
+    if normalized != text:
+        redacted_normalized = _redact_value_text(
+            normalized, key_predicate, auth_predicate, _depth=_depth + 1
+        )
+        if redacted_normalized != normalized:
+            return redacted_normalized
+        return text
     # A value decoded once by query_pairs may still hide a credential behind
     # another percent-encoding layer (``a%26api_key%3DSECRET``).  Decode to a
     # bounded fixed point for scanning; only return the decoded form when a
@@ -925,6 +1227,25 @@ def _redact_textual_url_base(
         authority = (
             user + ":<redacted>@" + host if colon else "<redacted>@" + host
         )
+    else:
+        authority_reason = _authority_credential_reason(
+            authority, key_predicate=key_predicate, auth_predicate=auth_predicate
+        )
+        invalid_port = _invalid_port_is_credential_shaped(
+            authority, authority_reason
+        )
+        cleaned_authority, _ = _scrub_authority(
+            authority,
+            key_predicate=key_predicate,
+            auth_predicate=auth_predicate,
+            userinfo_hint=invalid_port,
+        )
+        if (
+            cleaned_authority != authority
+            or authority_reason
+            or invalid_port
+        ):
+            authority = cleaned_authority or "<redacted>"
     tail = _redact_path_credentials(
         "/" + tail if separator else tail, key_predicate, auth_predicate
     )
@@ -973,8 +1294,30 @@ def _redact_url_text(
         )
     if parsed.scheme and parsed.netloc:
         netloc = parsed.netloc
+        host_part = netloc.rsplit("@", 1)[-1]
+        authority_reason = _authority_credential_reason(
+            host_part, key_predicate=key_predicate, auth_predicate=auth_predicate
+        )
+        try:
+            parsed.port
+        except ValueError:
+            invalid_port = _invalid_port_is_credential_shaped(
+                host_part, authority_reason
+            )
+        else:
+            invalid_port = False
+        cleaned_host, _ = _scrub_authority(
+            host_part,
+            key_predicate=key_predicate,
+            auth_predicate=auth_predicate,
+            userinfo_hint=invalid_port,
+        )
+        if cleaned_host != host_part or authority_reason or invalid_port:
+            host_part = cleaned_host or "<redacted>"
         if "@" in netloc:
-            netloc = "<redacted>@" + netloc.rsplit("@", 1)[-1]
+            netloc = "<redacted>@" + host_part
+        else:
+            netloc = host_part
         path = _redact_path_credentials(
             parsed.path, key_predicate, auth_predicate
         )

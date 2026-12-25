@@ -47,6 +47,7 @@ from .llm_retry import (
     _append_merged_query as _append_query,
     _forwardable_request_headers,
     _forwardable_response_headers,
+    _parse_content_length_value,
     _query_carries_credential,
     _read_bounded_body,
     _read_request_body,
@@ -332,15 +333,19 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
                 ),
                 None,
             )
+            declared_bytes = None
             if declared_length is not None:
                 try:
-                    declared_bytes = int(declared_length)
+                    declared_bytes = _parse_content_length_value(declared_length)
                 except (TypeError, ValueError):
-                    declared_bytes = None
-                if (
-                    declared_bytes is not None
-                    and declared_bytes > MAX_RESPONSE_BODY_BYTES
-                ):
+                    # Never forward a malformed or negative framing header with
+                    # a relayed body.
+                    self._send_error(
+                        502,
+                        "upstream response has an invalid Content-Length header",
+                    )
+                    return
+                if declared_bytes > MAX_RESPONSE_BODY_BYTES:
                     self._send_error(
                         502,
                         "upstream response body is larger than %d bytes"
@@ -352,9 +357,9 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header(key, value)
             if declared_length is not None:
                 # ``_forwardable_response_headers`` drops the framing header; re-emit
-                # the upstream value so a truncated success body raises
+                # the validated upstream value so a truncated success body raises
                 # IncompleteRead on the client instead of looking like a short 200.
-                self.send_header("Content-Length", declared_length)
+                self.send_header("Content-Length", str(declared_bytes))
             self.end_headers()
             try:
                 _relay_response_body(
@@ -485,39 +490,11 @@ def start_prep_proxy(target_base: str, prep: Mapping[str, Any]) -> Tuple[str, st
     target_query = ""
     try:
         parsed_target = urllib.parse.urlsplit(target_text)
-        if parsed_target.query:
-            # Use the shared semicolon-aware parser and scrub credentials
-            # embedded in non-secret parameter values; a raw parse_qsl
-            # flattened ``?a=1;b=2`` into one mangled value.
-            pairs = _query_pairs(parsed_target.query)
-            kept = []
-            for key, value in pairs:
-                decoded_key = _redaction._decode_repeated(key)
-                decoded_value = _redaction._decode_repeated(value)
-                if (
-                    decoded_key is None
-                    or decoded_value is None
-                    or _secret_query_key(key)
-                    or _secret_query_key(decoded_key)
-                ):
-                    continue
-                if _redaction._redact_value_text(
-                    key,
-                    _secret_query_key,
-                    _redaction._authorization_key,
-                ) != key:
-                    continue
-                kept.append(
-                    (
-                        key,
-                        _redaction._redact_value_text(
-                            value,
-                            _secret_query_key,
-                            _redaction._authorization_key,
-                        ),
-                    )
-                )
-            target_query = urllib.parse.urlencode(kept, doseq=True)
+        target_query = _redaction._sanitize_query(
+            parsed_target.query,
+            _secret_query_key,
+            _redaction._authorization_key,
+        )
     except ValueError:
         target_query = ""
     try:
@@ -612,7 +589,14 @@ def compaction_proxy_target(
         # proxy does not duplicate the path on every forwarded request.
         return _runtime()._normalized_patch_base_url(raw)
     except Exception:
-        return raw
+        # Never return the raw override on a normalization failure: an
+        # unparsable/non-http value can carry plaintext userinfo or a query
+        # secret.  Return its credential-free split form (or empty).
+        try:
+            safe, _secret = split_endpoint_credentials(raw)
+            return safe
+        except Exception:
+            return ""
 
 
 def start_compaction_proxy(

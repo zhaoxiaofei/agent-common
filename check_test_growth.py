@@ -43,13 +43,16 @@ HISTORICAL_RUN_MODULES = frozenset(
 )
 
 
-#: A run-named module carries the run's DATE.  ``test_fix_bugs_regressions.py``
-#: is the topic home for new regression cases and is deliberately not run-named.
-_RUN_NAME = re.compile(r"^test_(?:fix_bugs_verified|agent_common_fix_bugs)_\d{8}")
+#: Every module using the documented run-named prefixes is a per-run file,
+#: whatever spelling follows the prefix (a date is no longer required: a new
+#: ``test_fix_bugs_verified_new.py`` must not bypass the frozen-history guard).
+#: ``test_fix_bugs_regressions.py`` is the topic home for new regression cases
+#: and is deliberately not run-named.
+_RUN_NAME = re.compile(r"^test_(?:fix_bugs_verified|agent_common_fix_bugs)_")
 
 
 def is_run_named(path: Path) -> bool:
-    """Whether a file is a per-run regression file (``..._<yyyymmdd>...``)."""
+    """Whether a file uses the documented per-run regression module prefix."""
     return bool(_RUN_NAME.match(path.name))
 
 

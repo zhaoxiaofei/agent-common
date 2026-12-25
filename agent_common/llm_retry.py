@@ -84,6 +84,13 @@ class ResponseBodyTooLargeError(Exception):
     """An upstream response/error body exceeded ``MAX_RESPONSE_BODY_BYTES``."""
 
 
+def _parse_content_length_value(raw: Any) -> int:
+    """Strict HTTP Content-Length spelling: ASCII decimal digits only."""
+    if not isinstance(raw, str) or not raw or not raw.isascii() or not raw.isdigit():
+        raise ValueError("invalid Content-Length header")
+    return int(raw)
+
+
 def _declared_response_length(response: Any) -> Optional[int]:
     headers = getattr(response, "headers", None)
     if headers is None:
@@ -95,10 +102,9 @@ def _declared_response_length(response: Any) -> Optional[int]:
     if raw in (None, ""):
         return None
     try:
-        length = int(raw)
+        return _parse_content_length_value(raw)
     except (TypeError, ValueError):
         return None
-    return length if length >= 0 else None
 
 
 def _read_bounded_body(
@@ -167,12 +173,9 @@ def _declared_content_length(headers: Mapping[str, str]) -> Optional[int]:
     if raw in (None, ""):
         return None
     try:
-        length = int(raw)
+        return _parse_content_length_value(raw)
     except (TypeError, ValueError):
         raise ValueError("invalid Content-Length header") from None
-    if length < 0:
-        raise ValueError("invalid Content-Length header")
-    return length
 
 
 def _read_request_body(
@@ -458,15 +461,34 @@ def _merge_policy(
         "compaction_provider_label",
     ):
         if key in dots and dots[key] is not None:
-            if not isinstance(dots[key], str) or not dots[key].strip():
-                raise ValueError("dots.%s must be a non-empty string" % key)
+            value = dots[key]
+            if (
+                not isinstance(value, str)
+                or not value.strip()
+                or value != value.strip()
+            ):
+                raise ValueError(
+                    "dots.%s must be a non-empty string without surrounding whitespace"
+                    % key
+                )
+            if key in ("regular_api_key_env", "compaction_api_key_env") and not re.match(
+                r"^[A-Za-z_][A-Za-z0-9_]*$", value
+            ):
+                raise ValueError(
+                    "dots.%s must be an environment variable name" % key
+                )
     aliases = dots.get("compaction_api_key_aliases")
     if aliases is not None:
         if not isinstance(aliases, (list, tuple)) or not all(
-            isinstance(alias, str) and alias.strip() for alias in aliases
+            isinstance(alias, str)
+            and alias.strip()
+            and alias == alias.strip()
+            and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", alias)
+            for alias in aliases
         ):
             raise ValueError(
-                "dots.compaction_api_key_aliases must be a list of non-empty strings"
+                "dots.compaction_api_key_aliases must be a list of environment "
+                "variable names without surrounding whitespace"
             )
         dots["compaction_api_key_aliases"] = [str(alias) for alias in aliases]
     # The compaction tuning fields are consumed by int(...) in the generated
@@ -1150,6 +1172,17 @@ class RetryProxy:
             )
         if parsed.fragment:
             raise ValueError("upstream_base must not carry a URL fragment")
+        authority_problem = _redaction._authority_credential_reason(
+            parsed.netloc.rsplit("@", 1)[-1],
+            key_predicate=_credential_query_key,
+            auth_predicate=_redaction._authorization_key,
+        )
+        if authority_problem and authority_problem != "userinfo":
+            raise ValueError(
+                "upstream_base must not carry a credential assignment in its "
+                "authority; pass the credential in the forwarded Authorization "
+                "header instead"
+            )
         if _query_carries_credential(parsed.query):
             # The sibling prep proxy rejects the same target; accepting it here
             # stored the secret on the public ``upstream_base`` and appended it
@@ -1162,9 +1195,11 @@ class RetryProxy:
         try:
             # ``parsed.port`` raises ValueError for an out-of-range port; keep
             # the dedicated message so a bad target fails at construction time.
+            # Never echo the ValueError text: it quotes the raw port spelling,
+            # which can be a credential-shaped authority fragment.
             port = parsed.port
-        except ValueError as exc:
-            raise ValueError("upstream_base has an invalid port: %s" % exc) from None
+        except ValueError:
+            raise ValueError("upstream_base has an invalid port") from None
         if port is not None and not 0 < port <= 65535:
             # Port 0 is not a usable client port.  endpoint_base already
             # rejects it; accepting it here delayed the failure to the first
@@ -1575,7 +1610,7 @@ def _overlay_base_url(value: Any) -> str:
     A value without an http(s) scheme and host cannot route, so it raises
     ``ValueError`` (credential-free) instead of being emitted as ``baseURL``.
     """
-    text = str(value or "").strip()
+    text = _redaction._normalize_url_escapes(str(value or "").strip())
     try:
         parsed = urllib.parse.urlsplit(text)
     except ValueError:
@@ -1588,55 +1623,30 @@ def _overlay_base_url(value: Any) -> str:
         raise ValueError("base_url has an invalid port") from None
     if port is not None and not 0 < port <= 65535:
         raise ValueError("base_url has an invalid port: %d" % port)
-    netloc = parsed.netloc.rsplit("@", 1)[-1]
+    netloc_host = parsed.netloc.rsplit("@", 1)[-1]
+    authority_problem = _redaction._authority_credential_reason(
+        netloc_host,
+        key_predicate=_credential_query_key,
+        auth_predicate=_redaction._authorization_key,
+    )
+    netloc, _ = _redaction._scrub_authority(
+        netloc_host,
+        key_predicate=_credential_query_key,
+        auth_predicate=_redaction._authorization_key,
+    )
+    if authority_problem and authority_problem != "userinfo" or not netloc:
+        raise ValueError(
+            "base_url must not carry a credential in its authority"
+        )
     path = _redact_path_credentials(parsed.path.rstrip("/"))
     if path.endswith("/chat/completions"):
         path = path[: -len("/chat/completions")].rstrip("/")
     # A gateway may require a non-secret query parameter; keep it (and drop
-    # only credential-named values) so the generated baseURL stays routable.
-    query = ""
-    try:
-        kept = []
-        for piece in re.split(r"[&;]", parsed.query):
-            if not piece:
-                continue
-            pairs = urllib.parse.parse_qsl(
-                piece.replace(";", "&"), keep_blank_values=True
-            )
-            if not pairs:
-                continue
-            for key, value in pairs:
-                decoded_key = _redaction._decode_repeated(key)
-                decoded_value = _redaction._decode_repeated(value)
-                if (
-                    decoded_key is None
-                    or decoded_value is None
-                    or _credential_query_key(key)
-                    or _credential_query_key(decoded_key)
-                ):
-                    continue
-                if _redaction._redact_value_text(
-                    key, _credential_query_key, _redaction._authorization_key
-                ) != key:
-                    continue
-                redacted_value = _redaction._redact_value_text(
-                    value,
-                    _credential_query_key,
-                    _redaction._authorization_key,
-                )
-                if redacted_value == value:
-                    # Preserve the caller's original query spelling (for
-                    # example ``?path=/``) when nothing was masked.
-                    kept.append(piece)
-                else:
-                    kept.append(
-                        urllib.parse.urlencode(
-                            [(key, redacted_value)], doseq=True
-                        )
-                    )
-        query = "&".join(kept) if kept else ""
-    except ValueError:
-        query = ""
+    # only credential-bearing parameters) so the generated baseURL stays
+    # routable.  The shared sanitizer preserves non-secret parameter spelling.
+    query = _redaction._sanitize_query(
+        parsed.query, _credential_query_key, _redaction._authorization_key
+    )
     return urllib.parse.urlunsplit((parsed.scheme, netloc, path, query, ""))
 
 

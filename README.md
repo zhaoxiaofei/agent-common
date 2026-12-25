@@ -139,15 +139,18 @@ covered by the class docstring and are not separate callables.
 ## Default reasoning levels
 
 The catalog's `default_reasoning_level` is the one policy every harness reads
-when the operator sets no override; `check_model_catalog.py` pins it.  The
+when the operator sets no override; `check_model_catalog.py` validates that
+each served value is in the allowed vocabulary and carries recorded measurement
+evidence (it does not pin a particular level value).  The
 generated DSH overlay and the Codex `-c` overrides resolve the same value
 through `model_runtime`, so a level cannot drift between a checkout and an
 adapter.  By default the Claude Code route applies the catalog value only where
 the Anthropic-compatible endpoint documents the effort field (DeepSeek); the
 qwen and dots routes leave Claude Code's own effort setting untouched rather
 than send a field those endpoints do not document.  An explicit
-`PAPER_AGENT_REASONING_EFFORT` override still sets
-`CLAUDE_CODE_EFFORT_LEVEL` for every family, including qwen and dots, exactly
+`PAPER_AGENT_REASONING_EFFORT` override still reaches Claude Code for every
+family, including qwen and dots, as `CLAUDE_CODE_EFFORT_LEVEL`, except
+`none`/`off`, which disables effort selection and omits the variable, exactly
 as the override contract below states.
 
 | Model | Default level | Where it is applied |

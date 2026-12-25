@@ -370,6 +370,11 @@ def classify_turn_end(event: Any) -> Optional[AgentFailure]:
         if isinstance(error, Mapping):
             text = str(error.get("message") or "")
             code = code or str(error.get("code") or "").strip()
+        elif error:
+            # ``turn_end_error`` already accepts a primitive error payload
+            # (for example the transport error as a plain string); dropping it
+            # here classified a retryable failure as an unknown one.
+            text = str(error)
         text = text or str(reason.get("message") or "")
     text = text or str(event.get("message") or "")
     status = _extract_status(text) or _extract_status(code)

@@ -133,7 +133,7 @@ def _redacted_endpoint_text(value: Optional[str]) -> Optional[str]:
     """
     if value is None:
         return None
-    text = str(value)
+    text = _redaction._normalize_url_escapes(str(value))
     # A scheme is not required for a credential: a bare ``user:pw@host/v1``
     # carries userinfo just as a URL-shaped value does, and a host-less value
     # can still carry a credential query parameter.
@@ -2586,7 +2586,7 @@ def _normalized_patch_base_url(value: Any) -> str:
     non-secret part is re-attached here.  Every generated route uses this
     helper, so qwen/dots/endpoint/override URLs behave the same way.
     """
-    text = str(value or "")
+    text = _redaction._normalize_url_escapes(str(value or ""))
     safe = endpoint_base(text)
     query = _non_secret_query(text)
     return safe + ("?" + query if query else "")
@@ -2594,46 +2594,14 @@ def _normalized_patch_base_url(value: Any) -> str:
 
 def _non_secret_query(url: Any) -> str:
     """The non-credential query of ``url``, in its original spelling order."""
+    text = _redaction._normalize_url_escapes(str(url or ""))
     try:
-        parsed = urllib.parse.urlsplit(str(url or ""))
+        parsed = urllib.parse.urlsplit(text)
     except ValueError:
         return ""
-    kept = []
-    for piece in re.split(r"[&;]", parsed.query):
-        if not piece:
-            continue
-        pairs = _query_pairs(piece)
-        if not pairs:
-            continue
-        for key, value in pairs:
-            decoded_key = _redaction._decode_repeated(key)
-            decoded_value = _redaction._decode_repeated(value)
-            if (
-                decoded_key is None
-                or decoded_value is None
-                or _secret_query_key(key)
-                or _secret_query_key(decoded_key)
-            ):
-                continue
-            redacted_key = _redaction._redact_value_text(
-                key, _credential_key, _redaction._authorization_key
-            )
-            if redacted_key != key:
-                continue
-            redacted_value = _redaction._redact_value_text(
-                value, _credential_key, _redaction._authorization_key
-            )
-            if redacted_value == value:
-                # Keep the caller's original query spelling verbatim when no
-                # credential was masked (for example ``path=/``).
-                kept.append(piece)
-            else:
-                kept.append(
-                    urllib.parse.urlencode(
-                        [(redacted_key, redacted_value)], doseq=True
-                    )
-                )
-    return "&".join(kept) if kept else ""
+    return _redaction._sanitize_query(
+        parsed.query, _credential_key, _redaction._authorization_key
+    )
 
 
 def _is_loopback_url(value: Any) -> bool:
@@ -3587,7 +3555,14 @@ def effective_agent_model(cmd: Sequence[Any]) -> Dict[str, Any]:
             index = argv.index(name)
         except ValueError:
             return default
-        return argv[index + 1] if index + 1 < len(argv) else default
+        if index + 1 >= len(argv):
+            return default
+        value = argv[index + 1]
+        # A value flag followed by another option (``--model --json``) has no
+        # model value; recording the option name as the model is wrong.
+        if _redaction._looks_option_like(value):
+            return default
+        return value
 
     if "--endpoint" in argv:
         model_name = _arg("--model-name") or "default"

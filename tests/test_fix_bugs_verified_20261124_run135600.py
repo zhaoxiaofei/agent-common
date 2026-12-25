@@ -185,10 +185,19 @@ class GeneratedYamlQuotingTests(unittest.TestCase):
         self.assertIn('      "x: y":', overlay)
         self.assertIn("apiKeyEnv: DOTS_API_KEY", overlay)
 
-    def test_dots_overlay_quotes_policy_owned_provider_and_key_env(self):
+    def test_dots_overlay_quotes_policy_owned_provider_and_rejects_bad_key_env(self):
         policy = json.loads(json.dumps(llm_retry.DEFAULT_POLICY))
         policy["dots"]["compaction_provider"] = "x: y"
         policy["dots"]["compaction_api_key_env"] = "z: w"
+        with self.assertRaises(ValueError):
+            llm_retry.dots_dsh_overlay(
+                policy,
+                model="dots3-note-prev",
+                base_url="https://dots.example/v1",
+                context_window=1000,
+                max_tokens=100,
+            )
+        policy["dots"]["compaction_api_key_env"] = "CUSTOM_KEY"
         overlay = llm_retry.dots_dsh_overlay(
             policy,
             model="dots3-note-prev",
@@ -197,7 +206,7 @@ class GeneratedYamlQuotingTests(unittest.TestCase):
             max_tokens=100,
         )
         self.assertIn('      "x: y":', overlay)
-        self.assertIn('        apiKeyEnv: "z: w"', overlay)
+        self.assertIn('        apiKeyEnv: CUSTOM_KEY', overlay)
 
 
 class CredentialPredicateTests(unittest.TestCase):
