@@ -411,9 +411,12 @@ def main() -> int:
                 # when the catalog omits the value; that is not a fact the
                 # canonical catalog owns, so it is not an unexpected field.
                 if (
-                    field == "chat_max_tokens"
+                    field in ("chat_max_tokens", "base_url")
                     and catalogue[model_id].get(field) is None
                 ):
+                    # A sibling adapter still exposes its own default for an
+                    # optional catalog field; the canonical catalog does not
+                    # own a value for it, so it is not an unexpected field.
                     continue
                 problems.append(
                     "%s: %s has unexpected field %s" % (label, model_id, field)

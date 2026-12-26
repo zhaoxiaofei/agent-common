@@ -208,6 +208,23 @@ _CAPACITY_WORDS = ("overloaded", "capacity", "service unavailable", "server erro
 _TRANSPORT_WORDS = ("transport", "connection reset", "econnreset", "econnrefused",
                     "socket", "network", "broken pipe", "epipe", "tls")
 
+#: Provider/policy error codes mapped to the shared failure classes.  The
+#: retryable codes are the canonical ``llm_policy.json`` list; bare ``SERVER``
+#: and ``EMPTY_RESPONSE`` have no prose keyword that would otherwise match.
+_CODE_CLASSES = {
+    "RATE_LIMIT": FAILURE_RATE_LIMIT,
+    "QUOTA": FAILURE_RATE_LIMIT,
+    "SERVER": FAILURE_CAPACITY,
+    "TIMEOUT": FAILURE_TIMEOUT,
+    "TRANSPORT": FAILURE_TRANSPORT,
+    "EMPTY_RESPONSE": FAILURE_TRANSPORT,
+    "AUTH": FAILURE_AUTH,
+    "UNAUTHORIZED": FAILURE_AUTH,
+    "INVALID_API_KEY": FAILURE_AUTH,
+    "CONTEXT_LENGTH": FAILURE_CONTEXT_WINDOW,
+    "CONTEXT_WINDOW": FAILURE_CONTEXT_WINDOW,
+}
+
 
 def _extract_status(text: str) -> Optional[int]:
     """The HTTP status a failure message names, or ``None``.
@@ -379,6 +396,8 @@ def classify_turn_end(event: Any) -> Optional[AgentFailure]:
     text = text or str(event.get("message") or "")
     status = _extract_status(text) or _extract_status(code)
     kind = _classify_text(" ".join([code, text]), status)
+    if kind == FAILURE_UNKNOWN and status is None:
+        kind = _CODE_CLASSES.get(code.strip().upper(), FAILURE_UNKNOWN)
     # The message is copied into journals and reports, so it must be redacted
     # before it is stored: an endpoint URL inside a transport error carries the
     # same secret the request did.  ``recovery.redact_text`` is the one text

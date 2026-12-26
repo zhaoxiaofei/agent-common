@@ -133,8 +133,9 @@ wrappers that check out the pinned submodule commit in all three checkouts.
 
 See [`API.md`](API.md) for the supported imports and usage recipes.  Every
 public function and callable method has a docstring with an `Example` and a
-`Counterexample`, enforced by `test_public_api_docs.py`; public properties are
-covered by the class docstring and are not separate callables.
+`Counterexample`, enforced by `test_public_api_docs.py`; public properties
+also carry their own `Example`/`Counterexample` docstrings under the same
+contract.
 
 ## Default reasoning levels
 

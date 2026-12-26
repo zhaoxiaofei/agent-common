@@ -269,7 +269,15 @@ class AnswerProblem:
 
     @property
     def ok(self) -> bool:
-        """Whether the completion is a deliverable answer."""
+        """Whether the completion is a deliverable answer (``ANSWER_OK``).
+
+        Example: ``AnswerProblem(kind=ANSWER_OK, message="").ok`` is ``True``
+        so a caller can accept the response without inspecting the kind.
+
+        Counterexample: a retryable or refused answer (for example
+        ``ANSWER_TRUNCATED``) reports ``False`` even when it carries a useful
+        message; the message explains the problem, not success.
+        """
         return self.kind == ANSWER_OK
 
     def __repr__(self) -> str:

@@ -1195,14 +1195,41 @@ class AgentSelection:
 
     @property
     def is_endpoint(self) -> bool:
+        """Whether the selected model is a custom endpoint URL.
+
+        Example: a selection built with ``model="https://host/v1"`` reports
+        ``is_endpoint is True``.
+
+        Counterexample: a named model such as ``"qwen38-27b"`` reports
+        ``False`` even though its catalog entry has a base URL; it is a
+        provider model, not a custom endpoint.
+        """
         return agent_model_is_endpoint(self.model)
 
     @property
     def is_default(self) -> bool:
+        """Whether the selection uses the ``default`` harness-owned sentinel.
+
+        Example: ``AgentSelection(harness="dsh", model="default").is_default``
+        is ``True``.
+
+        Counterexample: ``None`` is the absence of a model choice, not the
+        sentinel: ``AgentSelection(harness="dsh", model=None).is_default`` is
+        ``False`` and the harness profile owns the model.
+        """
         return self.model == MODEL_DEFAULT
 
     @property
     def is_legacy(self) -> bool:
+        """Whether the selection came from the legacy ``--agent`` shortcut.
+
+        Example: a selection resolved from ``legacy_agent="qwen"`` carries the
+        legacy name and reports ``is_legacy is True``.
+
+        Counterexample: a selection resolved from ``--agent-harness`` /
+        ``--agent-model`` has ``legacy=None`` and reports ``False``; the flag
+        records provenance, not the model choice itself.
+        """
         return bool(self.legacy)
 
     def __repr__(self) -> str:
@@ -1228,6 +1255,16 @@ class AgentSelection:
 
     @property
     def label(self) -> str:
+        """The compact ``harness/model`` display label for logs and records.
+
+        Example: a ``dsh`` selection for ``dots3-note-preview`` reports
+        ``"dsh/dots3-note-preview"``; a custom endpoint is shown as
+        ``"dsh/custom-endpoint"`` so the URL is not repeated.
+
+        Counterexample: an empty harness/model pair reports ``"config-owned"``;
+        do not parse this label back into a model id, because endpoint URLs
+        are intentionally collapsed to ``custom-endpoint``.
+        """
         return agent_selection_label(self.harness, self.model)
 
     def model_info(self) -> Dict[str, Any]:
@@ -1639,7 +1676,21 @@ def _endpoint_catalog(base_url: str, api_key: str = "", timeout: float = 5.0) ->
         return []
     headers = {"Content-Type": "application/json"}
     if api_key:
-        headers["Authorization"] = "Bearer %s" % api_key
+        key_text = str(api_key)
+        if any(
+            ord(character) < 0x20
+            or ord(character) == 0x7F
+            or character in "\u2028\u2029"
+            for character in key_text
+        ):
+            # ``http.client`` would reject the header value with an exception
+            # that quotes the key verbatim; reject it with a fixed message
+            # before building the request.
+            raise _EndpointProbeError(
+                "the endpoint /models listing failed: the API key contains "
+                "a control character and cannot be sent in a header"
+            )
+        headers["Authorization"] = "Bearer %s" % key_text
     request = urllib.request.Request(
         _endpoint_models_url(base_url), headers=headers, method="GET"
     )
@@ -1692,8 +1743,11 @@ def _endpoint_catalog(base_url: str, api_key: str = "", timeout: float = 5.0) ->
         # A body within the byte bound can still be deeply nested enough that
         # ``json.loads`` raises RecursionError; it is remote input, not a
         # programming error, so it belongs to the probe-failure contract.
+        safe_exc = _DIAGNOSTIC_CONTROL_RE.sub(
+            " ", _redacted_endpoint_text(str(exc)) or ""
+        ).strip()
         raise _EndpointProbeError(
-            "the endpoint /models listing failed: %s" % exc
+            "the endpoint /models listing failed: %s" % safe_exc
         ) from None
     if not isinstance(body, dict):
         raise _EndpointProbeError(
@@ -2052,21 +2106,28 @@ def _env_base_url(name: str, default: str) -> Tuple[str, str]:
     try:
         parsed = urllib.parse.urlsplit(base)
     except ValueError:
-        return base, secret
+        raise ConfigError(
+            "the %s endpoint base URL is not a usable endpoint" % name
+        ) from None
     # Strip trailing slashes from the path only; a whole-string ``rstrip``
     # truncated non-secret query values that legitimately end in ``/``.
-    return (
-        urllib.parse.urlunsplit(
-            (
-                parsed.scheme,
-                parsed.netloc,
-                parsed.path.rstrip("/"),
-                parsed.query,
-                parsed.fragment,
-            )
-        ),
-        secret,
+    cleaned = urllib.parse.urlunsplit(
+        (
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path.rstrip("/"),
+            parsed.query,
+            parsed.fragment,
+        )
     )
+    problem = _stored_endpoint_problem(cleaned)
+    if problem:
+        # A credential-bearing env URL whose whole authority was replaced by
+        # ``<redacted>`` must not be used as a live provider host.
+        raise ConfigError(
+            "the %s endpoint base URL is not usable: %s" % (name, problem)
+        ) from None
+    return cleaned, secret
 
 
 def _normalized_family(selection: AgentSelection) -> str:
@@ -2291,12 +2352,19 @@ def _provider_family_settings(selection: AgentSelection) -> Dict[str, Any]:
         }
     if family == "deepseek":
         info = selection.model_info()
+        key_env = _validated_catalog_key_env(
+            "deepseek-flash", "DEEPSEEK_API_KEY"
+        )
         return {
             "family": family,
             "provider": info.get("dsh_provider") or "deepseek-official",
             "base_url": "",
-            "api_key": _env("DEEPSEEK_API_KEY") or _env("PAPER_DEEPSEEK_API_KEY"),
-            "api_key_env": "DEEPSEEK_API_KEY",
+            "api_key": (
+                _env(key_env)
+                or _env("DEEPSEEK_API_KEY")
+                or _env("PAPER_DEEPSEEK_API_KEY")
+            ),
+            "api_key_env": key_env,
             "model": selection.effective_model_id() or "deepseek-flash",
             # The shared catalog overlays AGENT_MODELS; read the capacity there
             # instead of duplicating it, so a catalog update cannot leave the
@@ -2378,7 +2446,10 @@ def selection_env(
         env[endpoint_api_key_env or AGENT_MODEL_API_KEY_ENV] = key or "dummy"
     elif family == "deepseek":
         if settings["api_key"]:
-            env.setdefault("DEEPSEEK_API_KEY", str(settings["api_key"]))
+            key_env = str(
+                settings.get("api_key_env") or "DEEPSEEK_API_KEY"
+            )
+            env.setdefault(key_env, str(settings["api_key"]))
     elif family == "qwen":
         env[str(settings["api_key_env"])] = str(
             settings["api_key"] or QWEN_DEFAULT_API_KEY
@@ -2503,11 +2574,14 @@ def selection_problem(
         AGENT_HARNESS_CLAUDE_CODE,
     ):
         if not settings["api_key"]:
+            key_env = str(
+                settings.get("api_key_env") or "DEEPSEEK_API_KEY"
+            )
             return (
-                "DEEPSEEK_API_KEY is not set; %s/deepseek-flash needs the "
+                "%s is not set; %s/deepseek-flash needs the "
                 "DeepSeek Responses/Anthropic route credential. Export "
-                "DEEPSEEK_API_KEY (or PAPER_DEEPSEEK_API_KEY)."
-                % effective.harness
+                "%s (or PAPER_DEEPSEEK_API_KEY)."
+                % (key_env, effective.harness, key_env)
             )
     if family == "dots" and not settings["api_key"]:
         key_env = str(settings.get("api_key_env") or "DOTS_API_KEY")
@@ -2655,6 +2729,11 @@ def _normalized_route_base_url(value: Any) -> str:
         except ValueError:
             raise exc from None
         if port is not None and not 0 < port <= 65535:
+            raise exc from None
+        if endpoint_credentials(text):
+            # The tolerance branch must not rebuild a credential-shaped
+            # authority from the raw netloc; keep endpoint_base's
+            # credential-free rejection.
             raise exc from None
         # Drop the query here: the shared tail below re-attaches the
         # non-secret query exactly once (the old text.rstrip("/") kept it and
@@ -3550,21 +3629,29 @@ def effective_agent_model(cmd: Sequence[Any]) -> Dict[str, Any]:
     argv = [str(item) for item in (cmd or [])]
     exe = os.path.basename(argv[0]).lower() if argv else ""
 
-    def _arg(name: str, default: str = "") -> str:
-        try:
-            index = argv.index(name)
-        except ValueError:
-            return default
-        if index + 1 >= len(argv):
-            return default
-        value = argv[index + 1]
-        # A value flag followed by another option (``--model --json``) has no
-        # model value; recording the option name as the model is wrong.
-        if _redaction._looks_option_like(value):
-            return default
-        return value
+    def _has_flag(name: str) -> bool:
+        return any(
+            item == name or item.startswith(name + "=") for item in argv
+        )
 
-    if "--endpoint" in argv:
+    def _arg(name: str, default: str = "") -> str:
+        for index, item in enumerate(argv):
+            if item == name:
+                if index + 1 >= len(argv):
+                    return default
+                value = argv[index + 1]
+            elif item.startswith(name + "="):
+                value = item[len(name) + 1 :]
+            else:
+                continue
+            # A value flag followed by another option (``--model --json``) has
+            # no model value; recording the option name as the model is wrong.
+            if _redaction._looks_option_like(value):
+                return default
+            return value
+        return default
+
+    if _has_flag("--endpoint"):
         model_name = _arg("--model-name") or "default"
         endpoint = _arg("--endpoint")
         # A live URL may carry userinfo or a query secret when the caller
@@ -3591,7 +3678,7 @@ def effective_agent_model(cmd: Sequence[Any]) -> Dict[str, Any]:
             ),
             "source": "--agent-model(custom endpoint)/--agent-model-api-key",
         }
-    if "--harness" in argv and "--model" in argv:
+    if _has_flag("--harness") and _has_flag("--model"):
         model = _arg("--model")
         # A raw endpoint URL may carry userinfo/query credentials; the record
         # must keep only the scheme/host/path, exactly like to_record().

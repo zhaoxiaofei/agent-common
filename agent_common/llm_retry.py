@@ -1177,7 +1177,12 @@ class RetryProxy:
             key_predicate=_credential_query_key,
             auth_predicate=_redaction._authorization_key,
         )
-        if authority_problem and authority_problem != "userinfo":
+        if authority_problem == "userinfo":
+            raise ValueError(
+                "upstream_base must not carry userinfo; pass the credential in "
+                "the forwarded Authorization header instead"
+            )
+        if authority_problem:
             raise ValueError(
                 "upstream_base must not carry a credential assignment in its "
                 "authority; pass the credential in the forwarded Authorization "

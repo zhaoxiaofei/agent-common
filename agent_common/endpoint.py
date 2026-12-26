@@ -63,8 +63,11 @@ def _invalid_port_is_credential_shaped(
     _host, separator, port_text = str(netloc or "").rpartition(":")
     if not separator or not port_text:
         return False
+    if port_text.isascii() and port_text.isdigit():
+        return False
     # A plain lowercase word (``host:bad``) is a diagnostic port typo, not a
-    # secret; mixed-case, numeric or punctuation-bearing spellings are masked.
+    # secret; mixed-case, digit-bearing or punctuation-bearing spellings are
+    # masked.
     return not (port_text.isalpha() and port_text.islower())
 
 
@@ -131,7 +134,16 @@ def _safe_endpoint_text(text: str) -> str:
         # (``http:///user:pw@host/v1``); ``https:///v1`` with no userinfo must
         # keep its shape.
         stripped = rest.lstrip("/")
-        if "@" in stripped.split("/", 1)[0]:
+        stripped_head = stripped.split("/", 1)[0]
+        stripped_reason = _authority_credential_reason(stripped_head)
+        stripped_invalid_port = _invalid_port_is_credential_shaped(
+            stripped_head, stripped_reason
+        )
+        if (
+            "@" in stripped_head
+            or stripped_reason
+            or stripped_invalid_port
+        ):
             rest = stripped
     elif rest.startswith("//"):
         prefix = "//"
@@ -152,9 +164,14 @@ def _safe_endpoint_text(text: str) -> str:
         # userinfo sits in the first segment that looks like the authority.
         # Preserve a legitimate host:port pair such as ``auth:8080``.
         authority_had_at = "@" in authority
+        authority_reason = _authority_credential_reason(authority)
+        invalid_port = _invalid_port_is_credential_shaped(
+            authority, authority_reason
+        )
         cleaned_authority, _ = _scrub_authority(
             authority,
-            userinfo_hint="@" in raw_text and not authority_had_at,
+            userinfo_hint=invalid_port
+            or ("@" in raw_text and not authority_had_at),
         )
         if not cleaned_authority and authority:
             # Never emit a host-less authority for a credential assignment
@@ -233,16 +250,48 @@ def _textual_endpoint_secret(text: str) -> str:
     before_query = raw.split("#", 1)[0]
     _head, _, query = before_query.partition("?")
     authority = _textual_authority(before_query)
-    if "@" in authority and _textual_userinfo_is_credential(before_query):
-        if not _usable_textual_authority(authority):
-            return ""
-        userinfo = authority.rsplit("@", 1)[0]
-        _user, separator, password = userinfo.partition(":")
-        if separator:
-            return urllib.parse.unquote(password)
-        # A username-only userinfo is the credential (for example a gateway
-        # bearer token written as ``https://TOKEN@host/v1``).
-        return urllib.parse.unquote(userinfo)
+    scheme_match = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*):", before_query)
+    opaque = (
+        scheme_match is not None
+        and scheme_match.group(1).lower()
+        in _redaction._OPAQUE_URI_SCHEMES
+    )
+    if not opaque:
+        if "@" in authority and _textual_userinfo_is_credential(before_query):
+            if not _usable_textual_authority(authority):
+                return ""
+            userinfo = authority.rsplit("@", 1)[0]
+            _user, separator, password = userinfo.partition(":")
+            if separator:
+                return urllib.parse.unquote(password)
+            # A username-only userinfo is the credential (for example a gateway
+            # bearer token written as ``https://TOKEN@host/v1``).
+            return urllib.parse.unquote(userinfo)
+        decoded_authority = _redaction._decode_repeated(authority)
+        if (
+            decoded_authority is not None
+            and "@" in decoded_authority
+            and "@" not in authority
+        ):
+            # Percent-encoded userinfo delimiters (``user%3Apw%40host``) are
+            # still userinfo; extract the decoded credential when usable.
+            userinfo, _at, host = decoded_authority.rpartition("@")
+            if _usable_textual_authority(host):
+                user, separator, password = userinfo.partition(":")
+                return password if separator else userinfo
+        if "@" not in authority:
+            authority_reason = _authority_credential_reason(authority)
+            invalid_port = _invalid_port_is_credential_shaped(
+                authority, authority_reason
+            )
+            if authority_reason or invalid_port:
+                _cleaned, found = _scrub_authority(
+                    authority,
+                    extract=True,
+                    userinfo_hint=invalid_port,
+                )
+                if found:
+                    return found[0]
     for component in (query, fragment):
         if not component:
             continue
@@ -512,13 +561,40 @@ def endpoint_credentials(url: str) -> str:
     )
     if authority_reason:
         return authority_reason
+    try:
+        parsed.port
+    except ValueError:
+        authority_host = parsed.netloc.rsplit("@", 1)[-1]
+        authority_reason = _authority_credential_reason(authority_host)
+        if _invalid_port_is_credential_shaped(
+            authority_host, authority_reason
+        ):
+            return "authority carries a credential"
     # A malformed authority (``http:///user:pw@host/v1`` or
     # ``http:/user:pw@host/v1``) is not represented by ``urlsplit``, but it
     # still carries a credential that must be rejected/redacted.  Only consult
     # the textual fallback when there is no parsed authority: for a well-formed
     # URL an ``@`` in the first path segment is a path character, not userinfo.
-    if not parsed.netloc and _textual_userinfo_is_credential(raw):
-        return "userinfo"
+    if not parsed.netloc:
+        if _textual_userinfo_is_credential(raw):
+            return "userinfo"
+        scheme_match = re.match(
+            r"^([A-Za-z][A-Za-z0-9+.\-]*):", raw
+        )
+        opaque = (
+            scheme_match is not None
+            and scheme_match.group(1).lower()
+            in _redaction._OPAQUE_URI_SCHEMES
+        )
+        if _redaction._is_url_shaped_value(raw) and not opaque:
+            textual_authority = _textual_authority(raw)
+            textual_reason = _authority_credential_reason(textual_authority)
+            if textual_reason:
+                return textual_reason
+            if _invalid_port_is_credential_shaped(
+                textual_authority, textual_reason
+            ):
+                return "authority carries a credential"
     for key, value in _query_pairs(parsed.query):
         decoded_key = _redaction._decode_repeated(key)
         decoded_value = _redaction._decode_repeated(value)
@@ -577,6 +653,10 @@ def _stored_endpoint_problem(url: str) -> str:
         return str(exc)
     if not host:
         return "not a URL with a host"
+    if host in ("<redacted>",) or (
+        host.startswith("<") and host.endswith(">")
+    ):
+        return "authority is a credential placeholder, not a host"
     if port is not None and not 0 < port <= 65535:
         return "invalid port %d" % port
     return ""
@@ -670,6 +750,12 @@ def endpoint_base(url: str) -> str:
     if parsed.scheme not in ("http", "https") or not host:
         raise config_error(
             "--agent-model endpoint %r is not an http(s) URL with a host" % safe
+        )
+    if host in ("<redacted>",) or (
+        host.startswith("<") and host.endswith(">")
+    ):
+        raise config_error(
+            "--agent-model endpoint %r has no usable host" % safe
         )
     host_authority = parsed.netloc.rsplit("@", 1)[-1]
     authority_problem = _authority_credential_reason(

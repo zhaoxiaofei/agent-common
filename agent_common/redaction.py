@@ -292,9 +292,20 @@ def credential_key(
         vocabulary = frozenset(_compact(entry) for entry in names)
     suffix_list = CREDENTIAL_KEY_SUFFIXES if suffixes is None else tuple(suffixes)
     text = _key_text(name).strip().lower()
-    if _compact(text) in vocabulary:
-        return True
-    return normalize_key(text).endswith(suffix_list)
+    # A mapping/query key may be percent-encoded (``api%5Fkey``,
+    # ``db%2Epassword``); the name/suffix predicates decode repeated escapes
+    # once so the encoded spelling cannot bypass credential masking while the
+    # caller keeps the original key spelling in the output.
+    decoded = _decode_repeated(text)
+    candidates = [text]
+    if decoded is not None and decoded != text:
+        candidates.append(decoded)
+    for candidate in candidates:
+        if _compact(candidate) in vocabulary:
+            return True
+        if normalize_key(candidate).endswith(suffix_list):
+            return True
+    return False
 
 
 def query_pairs(query: str) -> List[Tuple[str, str]]:
@@ -398,7 +409,7 @@ _CLI_FLAG_RE = re.compile(
 _OPTION_LIKE_RE = re.compile(r"^--?[A-Za-z]")
 
 _BEARER_TOKEN_RE = re.compile(
-    r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{6,})"
+    r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{4,})"
 )
 
 _OPAQUE_URI_SCHEMES = frozenset(
@@ -497,6 +508,18 @@ def _replace_assignments(
             break
         key = match.group("quoted") or match.group("key")
         is_auth = bool(auth_pred(key))
+        if (
+            not is_auth
+            and match.group("key") is not None
+            and match.group("sep") == ":"
+            and _is_host_port_segment_at(rendered, match.start())
+        ):
+            # ``auth:8080`` (a credential-word hostname plus a valid numeric
+            # port) is an authority/path segment, not a ``key: value``
+            # assignment; keep it readable like the URL sanitizer does.
+            pieces.append(rendered[position : match.end()])
+            position = match.end()
+            continue
         if is_auth or key_pred(key):
             value_pattern = _AUTHORIZATION_VALUE_RE if is_auth else _ASSIGNMENT_VALUE_RE
             value = value_pattern.match(rendered, match.end())
@@ -609,6 +632,17 @@ def _is_url_shaped_value(value: str) -> bool:
     if "://" in value or value.startswith("//"):
         return True
     return re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*:/", value) is not None
+
+
+_WHOLE_URL_VALUE_RE = re.compile(
+    r"(?i)(?:[A-Za-z][A-Za-z0-9+.\-]*://|//|[A-Za-z][A-Za-z0-9+.\-]*:/)"
+    r"[^\s'\"<>]+"
+)
+
+
+def _is_single_url_value(value: str) -> bool:
+    """Whether the whole value is one URL token rather than text containing one."""
+    return bool(_WHOLE_URL_VALUE_RE.fullmatch(str(value or "").strip()))
 
 
 def _is_credential_userinfo(text: str) -> bool:
@@ -724,6 +758,17 @@ def _is_host_port_segment(segment: str) -> bool:
     if match is None:
         return False
     return 0 < int(match.group(1)) <= 65535
+
+
+_HOST_PORT_AT_RE = re.compile(
+    r"[A-Za-z0-9._-]+:[0-9]{1,5}(?![A-Za-z0-9._-])"
+)
+
+
+def _is_host_port_segment_at(text: str, position: int) -> bool:
+    """Whether ``text[position:]`` starts with a valid ``host:port`` segment."""
+    match = _HOST_PORT_AT_RE.match(text, position)
+    return bool(match) and _is_host_port_segment(match.group(0))
 
 
 def _decode_repeated(
@@ -925,6 +970,19 @@ def _scrub_authority(
         if extract:
             secrets.append(urllib.parse.unquote(text))
         return "", secrets
+    if "@" in decoded:
+        # A percent-encoded userinfo delimiter (``user%3Apw%40host``) is still
+        # userinfo; strip it from the decoded authority and extract the secret.
+        userinfo, _at, decoded_host = decoded.rpartition("@")
+        if extract and userinfo:
+            user, separator, password = userinfo.partition(":")
+            secret = password if separator else userinfo
+            if secret:
+                secrets.append(secret)
+        text = decoded_host
+        decoded = decoded_host
+        if not text:
+            return text, secrets
     if "=" in decoded:
         key_part, _separator, value_part = decoded.partition("=")
         if key_pred(key_part) or auth_pred(key_part):
@@ -1003,15 +1061,20 @@ def _sanitize_query_component(
                 or auth_pred(decoded_key)
             ):
                 return True, "", secrets
-        scrubbed = _redact_value_text(text, key_pred, auth_pred)
-        if scrubbed == text:
-            return False, text, secrets
         decoded = _decode_repeated(text)
         if decoded is not None:
             _cleaned, found = _replace_assignments(
                 decoded, key_pred, auth_pred, replacement="", collect=True
             )
-            secrets.extend(item for item in found if item)
+            if found:
+                # Drop a component that is itself a credential assignment
+                # (``api%5Fkey%3DSECRET`` or ``api_key:SECRET``) rather than
+                # keeping a redacted parameter in the safe URL.
+                secrets.extend(item for item in found if item)
+                return True, "", secrets
+        scrubbed = _redact_value_text(text, key_pred, auth_pred)
+        if scrubbed == text:
+            return False, text, secrets
         return True, scrubbed, secrets
     pieces = re.split(r"[&;]", text)
     kept: List[str] = []
@@ -1108,23 +1171,35 @@ def _redact_value_text(
     # bounded fixed point for scanning; only return the decoded form when a
     # credential was actually masked, so ordinary encoded text is preserved.
     decoded = _decode_repeated(text)
-    if decoded is not None and decoded != text:
+    if (
+        decoded is not None
+        and decoded != text
+        and not _is_single_url_value(text)
+    ):
+        # A single URL-shaped value is scanned structurally by _redact_url_text
+        # (which decodes each query/path component itself); decoding the whole
+        # URL first turned ``%20`` into a space and split the URL before its
+        # query credential could be masked.  Free text that merely contains a
+        # URL still decodes whole-text assignments.
         redacted_decoded = _redact_value_text(
             decoded, key_predicate, auth_predicate, _depth=_depth + 1
         )
         if redacted_decoded != decoded:
             return redacted_decoded
+    # Mask a Bearer/Basic token before URL/assignment scanning so an assignment
+    # value or URL match that swallowed the scheme word cannot hide the token
+    # after it.
+    redacted = _BEARER_TOKEN_RE.sub(
+        lambda match: _redact_bearer_token(match, key_predicate), text
+    )
     redacted = _URL_RE.sub(
         lambda match: _redact_url_text(
             match.group(0), key_predicate, auth_predicate, _depth=_depth + 1
         ),
-        text,
+        redacted,
     )
     redacted = _redact_cli_flags(redacted, key_predicate, auth_predicate)
     redacted = _redact_text_assignments(redacted, key_predicate, auth_predicate)
-    redacted = _BEARER_TOKEN_RE.sub(
-        lambda match: _redact_bearer_token(match, key_predicate), redacted
-    )
     if decoded is None and _decode_repeated(redacted) is None:
         # The component stayed unreadable past the decode bound and no
         # structural redaction made it readable: fail closed instead of
@@ -1224,9 +1299,24 @@ def _redact_textual_url_base(
     if "@" in authority:
         userinfo, _at, host = authority.rpartition("@")
         user, colon, _password = userinfo.partition(":")
-        authority = (
-            user + ":<redacted>@" + host if colon else "<redacted>@" + host
+        masked_userinfo = (
+            user + ":<redacted>" if colon else "<redacted>"
         )
+        authority_reason = _authority_credential_reason(
+            host, key_predicate=key_predicate, auth_predicate=auth_predicate
+        )
+        invalid_port = _invalid_port_is_credential_shaped(
+            host, authority_reason
+        )
+        cleaned_host, _ = _scrub_authority(
+            host,
+            key_predicate=key_predicate,
+            auth_predicate=auth_predicate,
+            userinfo_hint=invalid_port,
+        )
+        if cleaned_host != host or authority_reason or invalid_port:
+            host = cleaned_host or "<redacted>"
+        authority = masked_userinfo + "@" + host
     else:
         authority_reason = _authority_credential_reason(
             authority, key_predicate=key_predicate, auth_predicate=auth_predicate

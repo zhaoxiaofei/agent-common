@@ -219,6 +219,10 @@ RUN_STATUSES = (
     # was the operator's one signal that the run was degraded rather than
     # blocked, and it must not collapse into `unknown`.
     "degraded",
+    # A fallback journal/report replaced by a later authoritative run is
+    # finalized by paper-refine as ``superseded``; it is a real terminal status,
+    # not an unknown one.
+    "superseded",
     "start_failed",
     "unknown",
 )
@@ -430,10 +434,29 @@ class ThresholdExceeded(Exception):
 
     @property
     def code(self) -> str:
+        """The diagnostic code of the threshold-crossing diagnostic.
+
+        Example: when ``Diagnostic(TIER_ERROR, "GIT_COMMIT_FAILED", ...)``
+        crosses the configured fail tier, the raised exception's ``code`` is
+        ``"GIT_COMMIT_FAILED"``.
+
+        Counterexample: do not parse ``code`` from the exception message; it
+        returns the original diagnostic's code unchanged so a catch block can
+        branch on it without string matching.
+        """
         return self.diagnostic.code
 
     @property
     def tier(self) -> int:
+        """The integer severity rank (0..4) of the triggering diagnostic.
+
+        Example: a ``TIER_ERROR`` diagnostic that raises this exception reports
+        ``tier == 3``, matching its :data:`TIER_ERROR` rank.
+
+        Counterexample: the configured fail threshold is stored separately as
+        ``threshold``; reading ``tier`` alone does not tell whether the
+        diagnostic was strictly above the policy threshold.
+        """
         return self.diagnostic.tier
 
 
@@ -1548,6 +1571,14 @@ class RecoveryJournal:
                 if not payload.get("sequence"):
                     payload["sequence"] = allocated_sequence
             self._sequence = max(self._sequence, record_sequence(payload))
+            match = re.search(r"-(\d+)$", event_id)
+            if match is not None:
+                try:
+                    self._sequence = max(
+                        self._sequence, int(match.group(1))
+                    )
+                except (ValueError, OverflowError):
+                    pass
             if event_id and event_id in self._event_ids:
                 # Reopening a run must not overwrite the earlier event under
                 # the same id (``records`` keeps only the first occurrence).
@@ -1898,7 +1929,7 @@ class MarkdownReport:
             primary_error = exc
         if self.fallback_path is not None:
             try:
-                return self.fallback_path.read_text(
+                text = self.fallback_path.read_text(
                     encoding="utf-8", errors="replace"
                 )
             except FileNotFoundError:
@@ -1907,6 +1938,18 @@ class MarkdownReport:
                 raise ReportWriteError(
                     "cannot read recovery report %s: %s" % (self.fallback_path, exc)
                 ) from exc
+            else:
+                # A fallback report may carry its own title (e.g.
+                # "Recovery report (fallback)").  The primary report created
+                # from it must use the primary report's title, not inherit
+                # the fallback heading.
+                if text.startswith("# "):
+                    first, separator, rest = text.partition("\n")
+                    if first[2:].strip() != self.title:
+                        text = "# %s%s%s" % (
+                            self.title, separator, rest
+                        )
+                return text
         if primary_error is not None:
             raise ReportWriteError(
                 "cannot read recovery report %s: %s" % (self.path, primary_error)
@@ -2719,7 +2762,7 @@ class RecoveryController:
 def recovery_summary_line(records: Sequence[RecoveryRecord]) -> str:
     """A concise one-line summary of recovery outcomes and review needs.
 
-    Example: ``"3 recovery event(s): 1 recovered, 1 degraded, 1 exhausted; 2
+    Example: ``"3 recovery event(s): 1 degraded, 1 exhausted, 1 recovered; 2
     event(s) require human review."``
 
     Counterexample: "recovery succeeded" is not acceptable when any event is

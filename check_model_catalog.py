@@ -366,10 +366,10 @@ def main() -> int:
                     parsed = urllib.parse.urlsplit(base_url)
                     host = parsed.hostname
                     port = parsed.port
-                except ValueError as exc:
+                except ValueError:
                     problems.append(
-                        "%s: bad base_url %r (%s)"
-                        % (safe_id, _redacted_url(base_url), exc)
+                        "%s: bad base_url %r (invalid URL or port)"
+                        % (safe_id, _redacted_url(base_url))
                     )
                 else:
                     if not host:
@@ -382,6 +382,24 @@ def main() -> int:
                             "%s: base_url has an invalid port: %r"
                             % (safe_id, _redacted_url(base_url))
                         )
+                    else:
+                        try:
+                            from agent_common.endpoint import (
+                                split_endpoint_credentials,
+                                _stored_endpoint_problem,
+                            )
+
+                            safe_base, _secret = split_endpoint_credentials(
+                                base_url
+                            )
+                            problem = _stored_endpoint_problem(safe_base)
+                        except Exception:  # noqa: BLE001 - checker reports, never crashes
+                            problem = ""
+                        if problem:
+                            problems.append(
+                                "%s: base_url is not a usable endpoint: %r"
+                                % (safe_id, _redacted_url(base_url))
+                            )
         for field in ("api_key_env", "provider"):
             value = entry.get(field)
             if value is not None and (

@@ -15,10 +15,10 @@ from agent_common import (
 ```
 
 Every public function and callable method has a docstring with at least one
-`Example` and one `Counterexample`; `test_public_api_docs.py` enforces that
-contract.  Public properties are part of their class docstring rather than
-separate callables.  Names beginning with `_` are private and may change
-without notice.
+`Example` and one `Counterexample`; public properties are documented with the
+same `Example`/`Counterexample` contract, and `test_public_api_docs.py`
+enforces it.  Names beginning with `_` are private and may change without
+notice.
 
 ## Package identity
 

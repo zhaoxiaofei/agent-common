@@ -28,9 +28,14 @@ def public_functions(module):
             yield name, obj
         elif inspect.isclass(obj) and obj.__module__ == module.__name__:
             for method_name, method in vars(obj).items():
-                if method_name.startswith("_") or isinstance(method, property):
+                if method_name.startswith("_"):
                     continue
-                if inspect.isfunction(method):
+                if isinstance(method, property):
+                    if method.fget is not None:
+                        yield f"{name}.{method_name}", method.fget
+                elif isinstance(method, classmethod):
+                    yield f"{name}.{method_name}", method.__func__
+                elif inspect.isfunction(method):
                     yield f"{name}.{method_name}", method
 
 

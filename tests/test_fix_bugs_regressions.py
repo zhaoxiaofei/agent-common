@@ -4020,5 +4020,707 @@ class VerifiedFindingsWave20261225Tests(unittest.TestCase):
                 self.assertEqual(recovery.redact_text(raw), raw)
 
 
+class VerifiedFindingsWave20261226Tests(unittest.TestCase):
+    """Regression tests for the 23 verified 2026-12-26 findings."""
+
+    def test_invalid_port_credential_scrubbed_for_every_scheme_form(self):
+        for raw in (
+            "ftp://host:SECRET/v1",
+            "//host:SECRET/v1",
+            "http:///host:SECRET/v1",
+        ):
+            with self.subTest(raw=raw):
+                self.assertNotIn("SECRET", endpoint.redact_endpoint_url(raw))
+                safe, secret = endpoint.split_endpoint_credentials(raw)
+                self.assertNotIn("SECRET", safe)
+                self.assertEqual(secret, "SECRET")
+                with self.assertRaises(Exception) as caught:
+                    endpoint.endpoint_base(raw)
+                self.assertNotIn("SECRET", str(caught.exception))
+        for raw in ("ftp://host:bad/v1", "//auth:8080/v1", "https://auth:8080/v1"):
+            with self.subTest(raw=raw):
+                self.assertEqual(endpoint.redact_endpoint_url(raw), raw)
+                self.assertEqual(endpoint.split_endpoint_credentials(raw), (raw, ""))
+
+    def test_percent_encoded_userinfo_is_scrubbed_everywhere(self):
+        raw = "https://user%3Apw%40host/v1"
+        self.assertEqual(endpoint.endpoint_credentials(raw), "userinfo")
+        self.assertEqual(endpoint.redact_endpoint_url(raw), "https://host/v1")
+        self.assertEqual(endpoint.split_endpoint_credentials(raw), ("https://host/v1", "pw"))
+        self.assertEqual(endpoint.endpoint_base(raw), "https://host/v1")
+        self.assertNotIn("pw", endpoint.endpoint_credentials(raw))
+        with self.assertRaises(ValueError) as caught:
+            llm_retry.RetryProxy(raw)
+        self.assertNotIn("pw", str(caught.exception))
+        self.assertEqual(llm_retry._overlay_base_url(raw), "https://host/v1")
+        with self.assertRaises(model_runtime.ConfigError) as caught:
+            model_runtime.resolve_agent_selection(harness="dsh", model=raw)
+        self.assertNotIn("pw", str(caught.exception))
+        # Scheme-relative and malformed forms also extract the decoded secret.
+        self.assertEqual(
+            endpoint.split_endpoint_credentials("//user%3Apw%40host/v1"),
+            ("//host/v1", "pw"),
+        )
+
+    def test_bearer_scheme_after_assignment_is_still_redacted(self):
+        cases = (
+            ("token=abc?q=Bearer SECRET", "SECRET"),
+            ("api_key=abc?q=Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("https://host/v1?auth=Bearer%20SECRET", "SECRET"),
+        )
+        for text, secret in cases:
+            with self.subTest(text=text):
+                redacted = recovery.redact_text(text)
+                self.assertNotIn(secret, redacted)
+                self.assertIn("<redacted>", redacted)
+                self.assertNotIn(secret, endpoint._redact_free_text_credentials(text))
+
+    def test_mixed_text_with_url_keeps_encoded_assignments_redacted(self):
+        self.assertEqual(
+            recovery.redact_text("token%3DSECRET https://host/v1"),
+            "token=<redacted> https://host/v1",
+        )
+        for text in (
+            "api_key%3DSECRET https://host/v1",
+            "https://host/v1 token%253DSECRET",
+            "mailto:/x token%3DSECRET",
+            "x token%3DSECRET https://host/v1",
+        ):
+            with self.subTest(text=text):
+                self.assertNotIn("SECRET", recovery.redact_text(text))
+                self.assertNotIn(
+                    "SECRET", endpoint._redact_free_text_credentials(text)
+                )
+        self.assertEqual(
+            model_runtime.redact_prep_object(
+                {"msg": "token%3DSECRET https://host/v1"}
+            ),
+            {"msg": "token=<redacted> https://host/v1"},
+        )
+
+    def test_bearer_token_after_url_query_assignment_is_redacted(self):
+        for text, secret in (
+            ("https://host/v1?api_key=abc?q=Bearer SECRET", "SECRET"),
+            (
+                "https://host/v1?api_key=abc?q=Basic dXNlcjpwYXNz",
+                "dXNlcjpwYXNz",
+            ),
+        ):
+            with self.subTest(text=text):
+                redacted = recovery.redact_text(text)
+                self.assertNotIn(secret, redacted)
+                self.assertIn("<redacted>", redacted)
+                self.assertNotIn(secret, endpoint._redact_free_text_credentials(text))
+
+    def test_scheme_less_userinfo_invalid_port_is_redacted(self):
+        redacted = recovery.redact_text("user:pass@host:SECRET")
+        self.assertEqual(redacted, "user:<redacted>@<redacted>")
+        self.assertNotIn("SECRET", redacted)
+        self.assertNotIn("pass", redacted)
+        self.assertEqual(
+            recovery.redact_text("user:pass@host:8080/v1"),
+            "user:<redacted>@host:8080/v1",
+        )
+
+    def test_split_query_component_drops_encoded_or_colon_credential(self):
+        for raw, expected_secret in (
+            ("https://host/v1?api%5Fkey%3DSECRET", "SECRET"),
+            ("https://host/v1?api_key:SECRET", "SECRET"),
+            ("https://host/v1?token%3Dabc", "abc"),
+        ):
+            with self.subTest(raw=raw):
+                safe, secret = endpoint.split_endpoint_credentials(raw)
+                self.assertEqual(secret, expected_secret)
+                self.assertNotIn("SECRET", safe)
+                self.assertNotIn("api_key", safe)
+                self.assertNotIn("token", safe)
+                self.assertEqual(endpoint.endpoint_credentials(safe), "")
+
+    def test_placeholder_redacted_authority_is_never_used_as_host(self):
+        base = json.loads(
+            (Path(__file__).resolve().parents[1] / "agent_common" / "model_catalog.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        for entry in base["models"]:
+            if entry["id"] == "qwen3.8-27b":
+                entry["base_url"] = "https://api_key=SECRET/v1"
+        table = {
+            "qwen38-27b": {
+                "id": "qwen3.8-27b",
+                "context_window": 1,
+                "max_tokens": 1,
+            }
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model_catalog.json"
+            path.write_text(json.dumps(base), encoding="utf-8")
+            with self.assertRaises(model_runtime.ConfigError) as caught:
+                catalog.overlay_catalog(table, path, missing_is_fatal=True)
+            self.assertNotIn("SECRET", str(caught.exception))
+            self.assertIn("credential placeholder", str(caught.exception))
+        self.assertTrue(endpoint._stored_endpoint_problem("https://<redacted>/v1"))
+        for raw in ("https://host:SECRET/v1", "https://api_key=SECRET/v1"):
+            with mock.patch.dict(
+                os.environ, {"PAPER_QWEN_BASE_URL": raw}, clear=True
+            ):
+                selection = model_runtime.resolve_agent_selection(
+                    harness="dsh", model="qwen38-27b"
+                )
+                with self.assertRaises(model_runtime.ConfigError) as caught:
+                    model_runtime._provider_family_settings(selection)
+                self.assertNotIn("SECRET", str(caught.exception))
+                self.assertFalse(
+                    "https://<redacted>/v1" in model_runtime.selection_problem(selection)
+                )
+        base_document = json.loads(
+            (Path(__file__).resolve().parents[1] / "agent_common" / "model_catalog.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        for entry in base_document["models"]:
+            if entry["id"] == "qwen3.8-27b":
+                entry["base_url"] = "https://api_key=SECRET/v1"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model_catalog.json"
+            path.write_text(json.dumps(base_document), encoding="utf-8")
+            output = io.StringIO()
+            with mock.patch.object(
+                check_model_catalog, "CANONICAL", path
+            ), mock.patch.object(check_model_catalog, "COPIES", []):
+                with contextlib.redirect_stdout(output):
+                    code = check_model_catalog.main()
+        self.assertEqual(code, 1)
+        self.assertIn("base_url", output.getvalue())
+        self.assertNotIn("SECRET", output.getvalue())
+
+    def test_catalog_checker_does_not_echo_credential_shaped_invalid_port(self):
+        base = json.loads(
+            (Path(__file__).resolve().parents[1] / "agent_common" / "model_catalog.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        for raw in ("https://host:SECRET/v1", "https://auth:SECRET/v1"):
+            with self.subTest(raw=raw):
+                document = json.loads(json.dumps(base))
+                for entry in document["models"]:
+                    if entry["id"] == "qwen3.8-27b":
+                        entry["base_url"] = raw
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "model_catalog.json"
+                    path.write_text(json.dumps(document), encoding="utf-8")
+                    output = io.StringIO()
+                    errors = io.StringIO()
+                    with mock.patch.object(
+                        check_model_catalog, "CANONICAL", path
+                    ), mock.patch.object(check_model_catalog, "COPIES", []):
+                        with contextlib.redirect_stdout(
+                            output
+                        ), contextlib.redirect_stderr(errors):
+                            code = check_model_catalog.main()
+                self.assertEqual(code, 1)
+                self.assertIn("base_url", output.getvalue())
+                self.assertNotIn("SECRET", output.getvalue())
+                self.assertNotIn("SECRET", errors.getvalue())
+
+    def test_overlay_catalog_validates_unreferenced_entries(self):
+        document = json.loads(
+            (Path(__file__).resolve().parents[1] / "agent_common" / "model_catalog.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        for entry in document["models"]:
+            if entry["id"] == "gpt-6.1-sol":
+                entry["context_window"] = "not-an-int"
+        table = {
+            "qwen38-27b": {
+                "id": "qwen3.8-27b",
+                "context_window": 1,
+                "max_tokens": 1,
+            }
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model_catalog.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            with self.assertRaises(model_runtime.ConfigError) as caught:
+                catalog.overlay_catalog(table, path, missing_is_fatal=True)
+            self.assertIn("context_window", str(caught.exception))
+        self.assertEqual(table["qwen38-27b"]["context_window"], 1)
+
+    def test_percent_encoded_mapping_keys_are_redacted(self):
+        obj = {
+            "api%5Fkey": "SECRET",
+            "db%2Epassword": "SECRET",
+            "api%255Fkey": "SECRET",
+            "api%2Dkey": "SECRET",
+        }
+        redacted = recovery.redact_value(obj)
+        self.assertEqual(
+            redacted,
+            {
+                "api%5Fkey": "<redacted>",
+                "db%2Epassword": "<redacted>",
+                "api%255Fkey": "<redacted>",
+                "api%2Dkey": "<redacted>",
+            },
+        )
+        prep = model_runtime.redact_prep_object(obj)
+        self.assertEqual(set(prep), set(obj))
+        self.assertTrue(all(value == "[REDACTED]" for value in prep.values()))
+        self.assertTrue(redaction.credential_key("api%5Fkey"))
+
+    def test_credential_word_host_ports_in_free_text_are_preserved(self):
+        for text in (
+            "https://auth:8080/v1",
+            "https://host/v1/auth:8080/x",
+            "auth:8080/v1",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(recovery.redact_text(text), text)
+                self.assertEqual(
+                    endpoint._redact_free_text_credentials(text), text
+                )
+        self.assertNotIn("SECRET", recovery.redact_text("https://auth:SECRET/v1"))
+
+    def test_effective_agent_model_accepts_equals_spellings(self):
+        record = model_runtime.effective_agent_model(
+            [
+                "paper_model_agent.py",
+                "--harness=dsh",
+                "--model=dots3-note-preview",
+            ]
+        )
+        self.assertEqual(record["name"], "dots3-note-preview")
+        self.assertEqual(record["id"], "dots3-note-prev")
+        self.assertEqual(record["harness"], "dsh")
+        record = model_runtime.effective_agent_model(
+            [
+                "paper_model_agent.py",
+                "--endpoint=https://h/v1",
+                "--model-name=m",
+                "--harness=dsh",
+                "--api-key=SECRET",
+            ]
+        )
+        self.assertEqual(record["name"], "m")
+        self.assertEqual(record["endpoint"], "https://h/v1")
+        self.assertEqual(record["harness"], "dsh")
+        self.assertTrue(record["api_key_set"])
+        self.assertNotIn("SECRET", json.dumps(record))
+        self.assertEqual(
+            model_runtime.effective_agent_model(
+                ["dsh", "--profile", "headless", "--model=--json"]
+            )["source"],
+            "dsh profile",
+        )
+
+    def test_deepseek_catalog_key_env_reaches_every_route(self):
+        original = model_runtime._MODEL_CATALOG_PATH
+        document = json.loads(Path(original).read_text(encoding="utf-8"))
+        for entry in document["models"]:
+            if entry["id"] == "deepseek-flash":
+                entry["api_key_env"] = "CUSTOM_DS_KEY"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model_catalog.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            model_runtime._MODEL_CATALOG_PATH = path
+            try:
+                model_runtime.reload_model_catalog()
+                self.assertEqual(
+                    model_runtime.model_fact("deepseek-flash", "api_key_env"),
+                    "CUSTOM_DS_KEY",
+                )
+                selection = model_runtime.resolve_agent_selection(
+                    harness="dsh", model="deepseek-flash"
+                )
+                self.assertEqual(
+                    model_runtime._provider_family_settings(selection)["api_key_env"],
+                    "CUSTOM_DS_KEY",
+                )
+                with mock.patch.dict(
+                    os.environ, {"CUSTOM_DS_KEY": "live"}, clear=True
+                ):
+                    self.assertEqual(
+                        model_runtime.selection_env(selection),
+                        {"CUSTOM_DS_KEY": "live"},
+                    )
+                    self.assertEqual(model_runtime.selection_problem(selection), "")
+                    codex = model_runtime.resolve_agent_selection(
+                        harness="gpt-codex", model="deepseek-flash"
+                    )
+                    self.assertEqual(
+                        model_runtime.selection_problem(codex), ""
+                    )
+                    self.assertIn(
+                        'model_providers.deepseek.env_key="CUSTOM_DS_KEY"',
+                        model_runtime.codex_provider_args(codex),
+                    )
+                    claude = model_runtime.resolve_agent_selection(
+                        harness="claude-code", model="deepseek-flash"
+                    )
+                    self.assertEqual(
+                        model_runtime.claude_environment(claude)[
+                            "ANTHROPIC_API_KEY"
+                        ],
+                        "live",
+                    )
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    problem = model_runtime.selection_problem(
+                        model_runtime.resolve_agent_selection(
+                            harness="gpt-codex", model="deepseek-flash"
+                        )
+                    )
+                    self.assertIn("CUSTOM_DS_KEY is not set", problem)
+                with mock.patch.dict(
+                    os.environ, {"PAPER_DEEPSEEK_API_KEY": "B"}, clear=True
+                ):
+                    self.assertEqual(
+                        model_runtime.selection_env(selection),
+                        {"CUSTOM_DS_KEY": "B"},
+                    )
+            finally:
+                model_runtime._MODEL_CATALOG_PATH = original
+                model_runtime.reload_model_catalog()
+
+    def test_cross_repo_check_accepts_omitted_optional_base_url(self):
+        catalogue = {
+            model_id: dict(entry)
+            for model_id, entry in check_cross_repo_consistency.CATALOGUE.items()
+        }
+        defaults = {
+            "qwen3.8-27b": "http://127.0.0.1:8000/v1",
+            "dots3-note-prev": "https://note3-prev-api.askdiandian.com/v1",
+        }
+        for model_id in defaults:
+            catalogue[model_id].pop("base_url", None)
+        observed = {}
+        for model_id, entry in catalogue.items():
+            observation = {
+                field: entry.get(field)
+                for field in check_cross_repo_consistency.expected_fields(
+                    model_id, catalogue
+                )
+            }
+            if model_id in defaults:
+                observation["base_url"] = defaults[model_id]
+            observed[model_id] = observation
+        completed = mock.Mock(returncode=0, stdout="OK", stderr="")
+        output = io.StringIO()
+        with mock.patch.object(
+            check_cross_repo_consistency,
+            "_read_catalogue",
+            return_value=(catalogue, ""),
+        ), mock.patch.object(
+            check_cross_repo_consistency.subprocess, "run", return_value=completed
+        ), mock.patch.object(
+            check_cross_repo_consistency, "probe", return_value=observed
+        ):
+            with contextlib.redirect_stdout(output):
+                code = check_cross_repo_consistency.main()
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertIn("OK gdp, paper-refine-eval and paper-refine", output.getvalue())
+
+    def test_proxy_oversized_close_delimited_response_is_a_502(self):
+        class OversizedCloseDelimited(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *args):
+                return
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                try:
+                    self.wfile.write(b"x" * 500)
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                self.close_connection = True
+
+        class SmallCloseDelimited(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *args):
+                return
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"hello")
+                self.wfile.flush()
+                self.close_connection = True
+
+        for handler, expected_status in (
+            (OversizedCloseDelimited, 502),
+            (SmallCloseDelimited, 200),
+        ):
+            with self.subTest(handler=handler.__name__):
+                upstream = _start_server(handler)
+                try:
+                    with mock.patch.object(
+                        proxy, "MAX_RESPONSE_BODY_BYTES", 100
+                    ):
+                        base, error = model_runtime.start_prep_proxy(
+                            "http://127.0.0.1:%d/v1"
+                            % upstream.server_address[1],
+                            {},
+                        )
+                        self.assertEqual(error, "")
+                        try:
+                            host, port = base.split("//", 1)[1].split("/", 1)[0].rsplit(":", 1)
+                            connection = http.client.HTTPConnection(
+                                host, int(port), timeout=5
+                            )
+                            connection.request("GET", "/v1/models")
+                            response = connection.getresponse()
+                            body = response.read()
+                            self.assertEqual(response.status, expected_status)
+                            if expected_status == 502:
+                                self.assertIn(b"larger than 100 bytes", body)
+                            else:
+                                self.assertEqual(body, b"hello")
+                                self.assertEqual(
+                                    response.getheader("Content-Length"), "5"
+                                )
+                            connection.close()
+                        finally:
+                            model_runtime.stop_prep_proxy(base)
+                finally:
+                    _stop_server(upstream)
+
+    def test_policy_retryable_error_codes_classify_retryable(self):
+        policy = json.loads(
+            (Path(__file__).resolve().parents[1] / "agent_common" / "llm_policy.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        for code in policy["retry"]["retryable_error_codes"]:
+            with self.subTest(code=code):
+                failure = dsh_events.classify_turn_end(
+                    {
+                        "type": "turn_end",
+                        "reason": {
+                            "kind": "error",
+                            "code": code,
+                            "error": {"message": ""},
+                        },
+                    }
+                )
+                self.assertIsNotNone(failure)
+                self.assertIn(failure.kind, dsh_events.RETRYABLE_FAILURES)
+                self.assertTrue(failure.retryable)
+        for code, kind in (
+            ("AUTH", dsh_events.FAILURE_AUTH),
+            ("CONTEXT_LENGTH", dsh_events.FAILURE_CONTEXT_WINDOW),
+        ):
+            failure = dsh_events.classify_turn_end(
+                {
+                    "type": "turn_end",
+                    "reason": {
+                        "kind": "error",
+                        "code": code,
+                        "error": {"message": ""},
+                    },
+                }
+            )
+            self.assertEqual(failure.kind, kind)
+            self.assertFalse(failure.retryable)
+
+    def test_models_probe_does_not_echo_control_character_key(self):
+        selection = model_runtime.resolve_agent_selection(
+            harness="dsh", model="http://127.0.0.1:1/v1"
+        )
+        for key in ("SECRETKEY\nX: y", "abc\nX: y"):
+            with self.subTest(key=key):
+                _name, _context, error = model_runtime.resolve_endpoint_model(
+                    selection, api_key=key
+                )
+                self.assertIn("/models listing failed", error)
+                self.assertNotIn("SECRETKEY", error)
+                self.assertNotIn("abc", error)
+                self.assertNotIn("\n", error)
+        # A lower-level exception that echoes a header value is also sanitized.
+        with mock.patch.object(
+            model_runtime.urllib.request,
+            "build_opener",
+            side_effect=ValueError(
+                "Invalid header value b'Bearer SECRETKEY\\nX: y'"
+            ),
+        ):
+            with self.assertRaises(model_runtime._EndpointProbeError) as caught:
+                model_runtime._endpoint_catalog(
+                    "https://host/v1", "SECRET-KEY"
+                )
+        self.assertNotIn("SECRET", str(caught.exception))
+        self.assertNotIn("\n", str(caught.exception))
+
+    def test_markdown_report_fallback_title_is_not_copied_to_primary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fallback = root / "fallback" / "RECOVERY.md"
+            fallback.parent.mkdir()
+            fallback.write_text(
+                "# Recovery report (fallback)\n\nold fallback section\n",
+                encoding="utf-8",
+            )
+            primary = root / "RECOVERY.md"
+            report = recovery.MarkdownReport(
+                primary, fallback_path=fallback, title="Recovery report"
+            )
+            self.assertTrue(report.read().startswith("# Recovery report\n"))
+            report.upsert_section("r1", "body")
+            text = primary.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith("# Recovery report\n"))
+            self.assertNotIn("(fallback)", text.splitlines()[0])
+            self.assertIn("old fallback section", text)
+
+    def test_superseded_status_is_canonical(self):
+        self.assertEqual(recovery.normalize_status("superseded"), ("superseded", ""))
+        self.assertEqual(
+            recovery.normalize_status("superseded (new start)"),
+            ("superseded", "superseded (new start)"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            journal = recovery.RecoveryJournal(directory, "r")
+            journal.start()
+            manifest = journal.finalize("superseded")
+            self.assertEqual(manifest["status"], "superseded")
+            saved = json.loads(
+                (Path(directory) / "run.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(saved["status"], "superseded")
+            self.assertEqual(saved["status_detail"], "")
+
+    def test_route_base_tolerance_rejects_credential_authorities(self):
+        for raw in (
+            "https://user:pw@api_key=SECRET/v1",
+            "https://api_key=SECRET/v1",
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(model_runtime.ConfigError) as caught:
+                    model_runtime._normalized_route_base_url(raw)
+                self.assertNotIn("pw", str(caught.exception))
+                self.assertNotIn("SECRET", str(caught.exception))
+        self.assertEqual(
+            model_runtime._normalized_route_base_url(
+                "https://user:pw@host/v1"
+            ),
+            "https://host/v1",
+        )
+
+    def test_short_mixed_case_basic_and_bearer_tokens_are_redacted(self):
+        for text, token in (
+            ("Basic YTpi", "YTpi"),
+            ("Basic YWJj", "YWJj"),
+            ("Bearer YTpi", "YTpi"),
+        ):
+            with self.subTest(text=text):
+                redacted = recovery.redact_text(text)
+                self.assertNotIn(token, redacted)
+                self.assertIn("<redacted>", redacted)
+        for prose in (
+            "basic validation passed",
+            "Basic Authentication failed",
+            "the bearer token expired",
+            "Bearer word",
+        ):
+            with self.subTest(prose=prose):
+                self.assertEqual(recovery.redact_text(prose), prose)
+
+    def test_journal_append_advances_sequence_from_event_id_suffix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = recovery.RecoveryJournal(directory, "r")
+            journal.start()
+            self.assertTrue(journal.append({"event_id": "r-0003"}))
+            self.assertEqual(journal.next_event_id(), "r-0004")
+            self.assertTrue(journal.append({"event_id": "r-0007"}))
+            self.assertEqual(journal.next_event_id(), "r-0008")
+
+    def test_endpoint_credentials_reports_invalid_port_credential(self):
+        for raw in (
+            "https://host:SECRET/v1",
+            "https://auth:SECRET/v1",
+            "https://host:api_key=SECRET/v1",
+        ):
+            with self.subTest(raw=raw):
+                description = endpoint.endpoint_credentials(raw)
+                self.assertIn("credential", description)
+                self.assertNotIn("SECRET", description)
+        self.assertEqual(
+            endpoint.endpoint_credentials("https://host:bad/v1"), ""
+        )
+
+    def test_recovery_summary_doc_matches_sorted_output(self):
+        def record(outcome):
+            return recovery.RecoveryRecord(
+                run_id="r",
+                event_id=outcome,
+                timestamp="t",
+                sequence=1,
+                code="X",
+                tier=2,
+                operation="o",
+                failure="f",
+                recovery_action="a",
+                outcome=outcome,
+            )
+
+        expected = (
+            "3 recovery event(s): 1 degraded, 1 exhausted, 1 recovered; "
+            "2 event(s) require human review."
+        )
+        self.assertEqual(
+            recovery.recovery_summary_line(
+                [record("recovered"), record("degraded"), record("exhausted")]
+            ),
+            expected,
+        )
+        doc = recovery.recovery_summary_line.__doc__ or ""
+        self.assertIn(
+            "1 degraded, 1 exhausted, 1 recovered", doc
+        )
+
+    def test_public_property_docstrings_are_covered(self):
+        import inspect
+        import tests.test_public_api_docs as docs_test
+        from agent_common import model_runtime as model_module
+        from agent_common import recovery as recovery_module
+
+        for cls, names in (
+            (
+                model_module.AgentSelection,
+                ("is_endpoint", "is_default", "is_legacy", "label"),
+            ),
+            (
+                recovery_module.ThresholdExceeded,
+                ("code", "tier"),
+            ),
+        ):
+            for name in names:
+                with self.subTest(cls=cls.__name__, name=name):
+                    prop = vars(cls)[name]
+                    doc = inspect.getdoc(prop) or ""
+                    self.assertIn("Example", doc)
+                    self.assertIn("Counterexample", doc)
+                    self.assertGreaterEqual(len(doc), 120)
+        documented = {
+            name
+            for module in docs_test.MODULES
+            for name, _function in docs_test.public_functions(module)
+        }
+        self.assertIn("AgentSelection.is_endpoint", documented)
+        self.assertIn("ThresholdExceeded.code", documented)
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(
+            encoding="utf-8"
+        )
+        api = (Path(__file__).resolve().parents[1] / "API.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("public properties", readme)
+        self.assertIn("public properties", api)
+
+
 if __name__ == "__main__":
     unittest.main()

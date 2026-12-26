@@ -113,21 +113,10 @@ def overlay_catalog(
             by_id[model_id] = entry
         pending: Dict[str, Dict[str, Any]] = {}
         stale: Dict[str, Tuple[str, ...]] = {}
-        for name, entry in models.items():
-            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
-                # A table entry without an id used to reach ``entry["id"]`` and
-                # surface as "the catalog is malformed: 'id'" -- blaming the
-                # document for the caller's table.
-                raise config_error(
-                    "the model table entry %r has no string 'id'; it cannot be "
-                    "matched against %s" % (name, path)
-                )
-            facts = by_id.get(entry["id"])
-            if facts is None:
-                raise config_error(
-                    "model %r (%s) is missing from %s"
-                    % (name, entry["id"], path)
-                )
+        referenced_ids = set()
+
+        def validate_entry(name: str, facts: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
+            base_secret = ""
             # ``int(...)`` used to accept 32768.9 and "150000", silently
             # changing the cap while check_model_catalog rejected the same
             # document.  Require the exact JSON integer type both places accept.
@@ -252,8 +241,6 @@ def overlay_catalog(
                         % (name, path, problem)
                     ) from None
                 update["base_url"] = safe_base
-                if base_secret:
-                    base_secrets[name] = base_secret
             if "api_key_env" in facts and facts["api_key_env"] is not None:
                 key_env = facts["api_key_env"]
                 # 123 used to become the environment variable name "123";
@@ -275,6 +262,25 @@ def overlay_catalog(
                         "a digit) in %s" % (name, path)
                     )
                 update["api_key_env"] = key_env
+            return update, base_secret
+
+        for name, entry in models.items():
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+                # A table entry without an id used to reach ``entry["id"]`` and
+                # surface as "the catalog is malformed: 'id'" -- blaming the
+                # document for the caller's table.
+                raise config_error(
+                    "the model table entry %r has no string 'id'; it cannot be "
+                    "matched against %s" % (name, path)
+                )
+            facts = by_id.get(entry["id"])
+            if facts is None:
+                raise config_error(
+                    "model %r (%s) is missing from %s"
+                    % (name, entry["id"], path)
+                )
+            referenced_ids.add(entry["id"])
+            update, base_secret = validate_entry(name, facts)
             pending[name] = update
             # A field the previous catalog supplied must disappear when the new
             # catalog omits it; an overlay would otherwise leave it stale and
@@ -282,6 +288,14 @@ def overlay_catalog(
             stale[name] = tuple(
                 key for key in _CATALOG_OWNED_MODEL_KEYS if key not in update
             )
+            if base_secret:
+                base_secrets[name] = base_secret
+        # Validate every catalog entry, not only those referenced by the
+        # caller's table: a reduced/empty table must not accept a malformed
+        # document that the full runtime would reject.
+        for model_id, facts in by_id.items():
+            if model_id not in referenced_ids:
+                validate_entry(model_id, facts)
         for name, update in pending.items():
             for key in stale[name]:
                 models[name].pop(key, None)

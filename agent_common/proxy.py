@@ -352,14 +352,44 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
                         % MAX_RESPONSE_BODY_BYTES,
                     )
                     return
-            self.send_response(getattr(response, "status", 200))
+            status = getattr(response, "status", 200)
+            if declared_length is None:
+                # A close-delimited response has no framing header, so an
+                # oversized body would surface after a 200 status as a clean
+                # EOF.  Buffer it within the bound before sending any headers;
+                # an overflow is a structured 502 and a successful body gets
+                # an explicit Content-Length.
+                try:
+                    buffered = _read_bounded_body(
+                        response, MAX_RESPONSE_BODY_BYTES
+                    )
+                except ResponseBodyTooLargeError as exc:
+                    self._send_error(502, str(exc))
+                    return
+                except (OSError, ValueError, http.client.HTTPException) as exc:
+                    self._send_error(
+                        502,
+                        "upstream response body was truncated: %s" % (exc,),
+                    )
+                    return
+                self.send_response(status)
+                for key, value in _forwardable_response_headers(
+                    response_header_items
+                ):
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(buffered)))
+                self.end_headers()
+                with contextlib.suppress(OSError):
+                    self.wfile.write(buffered)
+                    self.wfile.flush()
+                return
+            self.send_response(status)
             for key, value in _forwardable_response_headers(response_header_items):
                 self.send_header(key, value)
-            if declared_length is not None:
-                # ``_forwardable_response_headers`` drops the framing header; re-emit
-                # the validated upstream value so a truncated success body raises
-                # IncompleteRead on the client instead of looking like a short 200.
-                self.send_header("Content-Length", str(declared_bytes))
+            # ``_forwardable_response_headers`` drops the framing header; re-emit
+            # the validated upstream value so a truncated success body raises
+            # IncompleteRead on the client instead of looking like a short 200.
+            self.send_header("Content-Length", str(declared_bytes))
             self.end_headers()
             try:
                 _relay_response_body(
