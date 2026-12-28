@@ -37,6 +37,7 @@ from .endpoint import (
     _query_pairs,
     _secret_query_key,
     endpoint_base,
+    endpoint_credentials,
     split_endpoint_credentials,
 )
 from .errors import config_error
@@ -353,6 +354,35 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
                     )
                     return
             status = getattr(response, "status", 200)
+            chunked_response = any(
+                name.lower() == "transfer-encoding"
+                and "chunked" in str(value).lower()
+                for name, value in response_header_items
+            )
+            if declared_length is None and chunked_response:
+                # A chunked upstream (normal OpenAI SSE framing) is streamed
+                # as close-delimited HTTP/1.0: headers go out immediately and
+                # each decoded chunk is relayed and flushed under the same
+                # total-byte bound.  Buffering it until EOF defeated streaming.
+                self.close_connection = True
+                self.send_response(status)
+                for key, value in _forwardable_response_headers(
+                    response_header_items
+                ):
+                    self.send_header(key, value)
+                self.end_headers()
+                try:
+                    _relay_response_body(
+                        response,
+                        lambda chunk: (
+                            self.wfile.write(chunk),
+                            self.wfile.flush(),
+                        ),
+                        limit=MAX_RESPONSE_BODY_BYTES,
+                    )
+                except ResponseBodyTooLargeError:
+                    return
+                return
             if declared_length is None:
                 # A close-delimited response has no framing header, so an
                 # oversized body would surface after a 200 status as a clean
@@ -612,6 +642,25 @@ def compaction_proxy_target(
         return ""
     raw = str(base_url_override or settings.get("base_url") or "")
     if not raw:
+        return ""
+    # Live-target credential policy: start_prep_proxy and RetryProxy reject a
+    # credential-bearing target rather than silently stripping it and sending
+    # unauthenticated requests.  This helper returns only the target string,
+    # so a credential-bearing override yields "" (no proxy target) instead of
+    # the host-only URL.
+    try:
+        _safe_target, target_secret = split_endpoint_credentials(raw)
+    except (TypeError, ValueError):
+        _safe_target, target_secret = "", ""
+    try:
+        credential_problem = endpoint_credentials(raw)
+    except Exception:  # noqa: BLE001 - an unreadable target is not usable
+        credential_problem = "unreadable endpoint credential"
+    if (
+        target_secret
+        or credential_problem
+        or _redaction._is_credential_userinfo(raw)
+    ):
         return ""
     try:
         # Strip a ``/chat/completions`` suffix (and credential-free the URL)

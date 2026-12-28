@@ -111,24 +111,41 @@ def measure(tests_dir: Optional[Path] = None) -> dict:
             tree = ast.parse(text)
         except SyntaxError:
             continue
-        cases += sum(
-            1
-            for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
-        )
+        cases += _test_case_count(tree)
     return {"modules": len(modules), "cases": cases, "lines": lines}
 
 
-def _readable_text(path: Path) -> str:
-    """Read a module as UTF-8, or return ``""`` for an unreadable/binary file.
+def _test_case_count(tree: ast.AST) -> int:
+    """Count module-level and class-body ``test_*`` functions (sync and async).
 
-    Returning a sentinel keeps :func:`measure` from crashing on a malformed
+    Nested helper functions named ``test_*`` are not collected by unittest and
+    were over-counted; async test methods were under-counted because only
+    ``ast.FunctionDef`` was inspected.
+    """
+    count = 0
+    body = getattr(tree, "body", ())
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
+                count += 1
+        elif isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if item.name.startswith("test_"):
+                        count += 1
+    return count
+
+
+def _readable_text(path: Path) -> Optional[str]:
+    """Read a module as UTF-8, or return ``None`` for an unreadable/binary file.
+
+    Returning ``None`` keeps :func:`measure` from crashing on a malformed
     module; :func:`unreadable_modules` reports it as a checker FAIL.
     """
     try:
         return path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        return None  # type: ignore[return-value]
+        return None
 
 
 def unreadable_modules(tests_dir: Optional[Path] = None) -> list:

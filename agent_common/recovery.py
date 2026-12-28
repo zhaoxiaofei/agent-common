@@ -826,7 +826,8 @@ def redact_value(
     return value
 
 
-_LINE_BREAK_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
+_LINE_BREAK_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_JSON_LINE_SEPARATOR_RE = re.compile(r"[\x7f-\x9f\u2028\u2029]")
 _BACKTICK_RUN_RE = re.compile(r"`+")
 
 
@@ -1252,6 +1253,24 @@ def _atomic_write_text(path: Path, text: str) -> None:
             pass
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write raw ``data`` to ``path`` atomically (used to preserve evidence)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(".%s.tmp-%s" % (path.name, uuid.uuid4().hex[:8]))
+    try:
+        with open(temporary, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            if temporary.exists():
+                temporary.unlink()
+        except OSError:
+            pass
+
+
 def record_sequence(item: Any) -> int:
     """Return a record's numeric sequence, tolerating a malformed journal line.
 
@@ -1358,6 +1377,7 @@ class RecoveryJournal:
         self.events_path = self.directory / self.filename
         self.run_path = self.directory / "run.json"
         self._lock = threading.RLock()
+        self._file_lock_depth = 0
         self._sequence = 0
         self._sequence_seeded = False
         self._event_ids: set = set()
@@ -1376,6 +1396,66 @@ class RecoveryJournal:
 
     def _fallback_manifest_path(self) -> Path:
         return self.fallback_directory / ("%s-run.json" % self._run_token)
+
+    @contextlib.contextmanager
+    def _journal_write_lock(self):
+        """Hold the process lock and a sibling-file ``flock`` across processes.
+
+        Nested acquisitions on the same journal reuse the outer flock (a second
+        ``flock`` on another fd in the same process would block); when the
+        primary directory cannot hold a lock file, the fallback directory's
+        lock file serialises shared-fallback writers.
+        """
+        with self._lock:
+            if self._file_lock_depth > 0:
+                self._file_lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._file_lock_depth -= 1
+                return
+            handle = None
+            if fcntl is not None:
+                lock_path = self.events_path.with_name(
+                    self.events_path.name + ".lock"
+                )
+                try:
+                    lock_path.parent.mkdir(parents=True, exist_ok=True)
+                    handle = open(lock_path, "a+", encoding="utf-8")
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                except OSError:
+                    if handle is not None:
+                        try:
+                            handle.close()
+                        except OSError:
+                            handle = None
+                        handle = None
+                    if self.fallback_directory is not None:
+                        try:
+                            fallback_path = self._fallback_events_path()
+                            lock_path = fallback_path.with_name(
+                                fallback_path.name + ".lock"
+                            )
+                            lock_path.parent.mkdir(parents=True, exist_ok=True)
+                            handle = open(lock_path, "a+", encoding="utf-8")
+                            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                        except OSError:
+                            if handle is not None:
+                                try:
+                                    handle.close()
+                                except OSError:
+                                    pass
+                            handle = None
+            self._file_lock_depth += 1
+            try:
+                yield
+            finally:
+                self._file_lock_depth -= 1
+                if handle is not None:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        handle.close()
 
     def start(self, metadata: Optional[Mapping[str, Any]] = None) -> bool:
         """Create the journal directory and write the in-progress manifest.
@@ -1403,74 +1483,102 @@ class RecoveryJournal:
                 else None
             ),
         }
-        try:
-            self.directory.mkdir(parents=True, exist_ok=True)
-            # A previous start that never finalized leaves run.json saying
-            # "in_progress" for ever: a status reader then cannot tell a live
-            # run from a crashed one.  Preserve that manifest and record the
-            # interruption rather than silently overwriting the evidence.
-            try:
-                previous = json.loads(self.run_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError, RecursionError):
-                previous = None
-            if isinstance(previous, dict):
-                previous_status = previous.get("status")
-                canonical, detail = normalize_status(previous_status)
-                if previous_status in (None, "") or canonical == "in_progress":
-                    superseded_status = "interrupted"
-                    superseded_detail = "interrupted (superseded by a new start)"
-                else:
-                    superseded_status = (
-                        canonical if canonical != "unknown" else str(previous_status)
-                    )
-                    if canonical == "interrupted":
-                        superseded_detail = (
-                            detail or "interrupted (superseded by a new start)"
-                        )
-                    else:
-                        superseded_detail = (
-                            "%s (superseded by a new start)"
-                            % (detail or previous_status)
-                        )
-                superseded = dict(previous)
-                superseded.update(
-                    {
-                        "run_id": redact_text(
-                            str(previous.get("run_id") or self._safe_run_id)
-                        ),
-                        "status": superseded_status,
-                        "status_detail": superseded_detail,
-                        "started_at": previous.get("started_at"),
-                        "finished_at": started_at,
-                        "metadata": previous.get("metadata"),
-                    }
+        def _next_superseded_path() -> Path:
+            superseded_path = self.directory / "run.superseded.json"
+            suffix = 2
+            while superseded_path.exists():
+                # A reused journal directory can supersede several runs; a
+                # single fixed filename lost every manifest but the latest.
+                superseded_path = (
+                    self.directory / ("run.superseded-%d.json" % suffix)
                 )
-                superseded_path = self.directory / "run.superseded.json"
-                suffix = 2
-                while superseded_path.exists():
-                    # A reused journal directory can supersede several runs; a
-                    # single fixed filename lost every manifest but the latest.
-                    superseded_path = (
-                        self.directory / ("run.superseded-%d.json" % suffix)
+                suffix += 1
+            return superseded_path
+
+        try:
+            with self._journal_write_lock():
+                self.directory.mkdir(parents=True, exist_ok=True)
+                # A previous start that never finalized leaves run.json saying
+                # "in_progress" for ever: a status reader then cannot tell a live
+                # run from a crashed one.  Preserve that manifest and record the
+                # interruption rather than silently overwriting the evidence.
+                raw_previous: Optional[bytes] = None
+                previous: Any = None
+                try:
+                    raw_previous = self.run_path.read_bytes()
+                except FileNotFoundError:
+                    raw_previous = None
+                except OSError:
+                    raw_previous = None
+                if raw_previous is not None:
+                    try:
+                        previous = json.loads(raw_previous.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError, RecursionError):
+                        previous = None
+                if isinstance(previous, dict):
+                    previous_status = previous.get("status")
+                    canonical, detail = normalize_status(previous_status)
+                    if previous_status in (None, "") or canonical == "in_progress":
+                        superseded_status = "interrupted"
+                        superseded_detail = "interrupted (superseded by a new start)"
+                    else:
+                        superseded_status = (
+                            canonical if canonical != "unknown" else str(previous_status)
+                        )
+                        if canonical == "interrupted":
+                            superseded_detail = (
+                                detail or "interrupted (superseded by a new start)"
+                            )
+                        else:
+                            superseded_detail = (
+                                "%s (superseded by a new start)"
+                                % (detail or previous_status)
+                            )
+                    superseded = dict(previous)
+                    superseded.update(
+                        {
+                            "run_id": redact_text(
+                                str(previous.get("run_id") or self._safe_run_id)
+                            ),
+                            "status": superseded_status,
+                            "status_detail": superseded_detail,
+                            "started_at": previous.get("started_at"),
+                            "finished_at": started_at,
+                            "metadata": previous.get("metadata"),
+                        }
                     )
-                    suffix += 1
+                    superseded_path = _next_superseded_path()
+                    _atomic_write_text(
+                        superseded_path,
+                        json.dumps(
+                            _json_safe(superseded),
+                            indent=2,
+                            sort_keys=True,
+                            allow_nan=False,
+                        ),
+                    )
+                elif raw_previous is not None:
+                    # A crash-truncated or non-object manifest is still audit
+                    # evidence: preserve its exact bytes before overwriting and
+                    # record the interruption warning.
+                    superseded_path = _next_superseded_path()
+                    _atomic_write_bytes(superseded_path, raw_previous)
+                    self._record_audit_error(
+                        "JOURNAL_MANIFEST_SUPERSEDED",
+                        ValueError(
+                            "previous run manifest %s was not a JSON object; "
+                            "preserved as %s"
+                            % (self.run_path, superseded_path)
+                        ),
+                    )
                 _atomic_write_text(
-                    superseded_path,
+                    self.run_path,
                     json.dumps(
-                        _json_safe(superseded),
-                        indent=2,
-                        sort_keys=True,
-                        allow_nan=False,
+                        _json_safe(manifest), indent=2, sort_keys=True, allow_nan=False
                     ),
                 )
-            _atomic_write_text(
-                self.run_path,
-                json.dumps(
-                    _json_safe(manifest), indent=2, sort_keys=True, allow_nan=False
-                ),
-            )
-            self.status = "in_progress"
-            return True
+                self.status = "in_progress"
+                return True
         except (OSError, TypeError, ValueError) as exc:
             self._record_audit_error("JOURNAL_START_FAILED", exc)
             # The in-progress manifest above is only the intended state; a
@@ -1481,9 +1589,14 @@ class RecoveryJournal:
             self._fallback_manifest(manifest)
             return False
 
-    def _seed_sequence(self) -> None:
-        """Start numbering after the records an earlier process already wrote."""
-        if self._sequence_seeded:
+    def _seed_sequence(self, *, refresh: bool = False) -> None:
+        """Start numbering after the records an earlier process already wrote.
+
+        ``refresh=True`` re-reads the file under the cross-process lock before
+        allocating, so two processes appending to one journal never allocate
+        the same event id.
+        """
+        if self._sequence_seeded and not refresh:
             return
         self._sequence_seeded = True
         highest = 0
@@ -1496,7 +1609,7 @@ class RecoveryJournal:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            for line in text.splitlines():
+            for line in text.split("\n"):
                 try:
                     entry = json.loads(line)
                 except (ValueError, RecursionError):
@@ -1518,13 +1631,27 @@ class RecoveryJournal:
                             # A malformed suffix (thousands of digits) is not a
                             # sequence number; skip it instead of crashing.
                             pass
+        for pending in self.pending:
+            if not isinstance(pending, Mapping):
+                continue
+            event_id = str(pending.get("event_id") or "")
+            if not event_id:
+                continue
+            known.add(event_id)
+            highest = max(highest, record_sequence(pending))
+            match = re.search(r"-(\d+)$", event_id)
+            if match:
+                try:
+                    highest = max(highest, int(match.group(1)))
+                except (ValueError, OverflowError):
+                    pass
         self._event_ids = known
         self._sequence = max(self._sequence, highest)
 
     def _allocate_event_id(self) -> Tuple[str, int]:
         """Allocate an event id and its sequence under one lock."""
-        with self._lock:
-            self._seed_sequence()
+        with self._journal_write_lock():
+            self._seed_sequence(refresh=True)
             self._sequence += 1
             return (
                 "%s-%04d" % (self._run_token, self._sequence),
@@ -1555,21 +1682,48 @@ class RecoveryJournal:
         payload = redact_value(raw_payload)
         if not isinstance(payload, dict):  # defensive: redact_value preserves mappings
             payload = dict(record)
-        with self._lock:
-            self._seed_sequence()
+        with self._journal_write_lock():
+            self._seed_sequence(refresh=True)
             if raw_event_id not in (None, ""):
                 payload["event_id"] = _safe_identity_token(
                     raw_event_id, "event"
                 )
             event_id = str(payload.get("event_id") or "")
+            raw_sequence_present = payload.get("sequence") not in (None, "")
+            supplied_sequence = (
+                record_sequence(payload) if raw_sequence_present else 0
+            )
             if not event_id:
                 # Give every appended record a stable identity: two identical
                 # records without an event_id otherwise collapsed into one
                 # line-keyed entry when ``records()`` merged mirror lines.
-                event_id, allocated_sequence = self._allocate_event_id()
-                payload["event_id"] = event_id
-                if not payload.get("sequence"):
-                    payload["sequence"] = allocated_sequence
+                if supplied_sequence > 0:
+                    candidate = "%s-%04d" % (
+                        self._run_token, supplied_sequence
+                    )
+                    if candidate not in self._event_ids:
+                        event_id = candidate
+                        payload["event_id"] = candidate
+                    else:
+                        event_id, allocated_sequence = (
+                            self._allocate_event_id()
+                        )
+                        payload["event_id"] = event_id
+                        payload["sequence"] = allocated_sequence
+                else:
+                    event_id, allocated_sequence = self._allocate_event_id()
+                    payload["event_id"] = event_id
+                    if not raw_sequence_present or supplied_sequence <= 0:
+                        payload["sequence"] = allocated_sequence
+            elif not raw_sequence_present:
+                # An event_id supplied without a sequence gets the suffix as
+                # its sequence so records() sorts by the same identity order.
+                match = re.search(r"-(\d+)$", event_id)
+                if match is not None:
+                    try:
+                        payload["sequence"] = int(match.group(1))
+                    except (ValueError, OverflowError):
+                        pass
             self._sequence = max(self._sequence, record_sequence(payload))
             match = re.search(r"-(\d+)$", event_id)
             if match is not None:
@@ -1614,6 +1768,14 @@ class RecoveryJournal:
             ensure_ascii=False,
             allow_nan=False,
         )
+        # json.dumps(ensure_ascii=False) leaves Unicode line separators and C1
+        # controls raw; a raw U+2028/U+2029 splits the JSONL record for any
+        # splitlines() reader and silently lost the whole event.  Escape them
+        # as JSON \uXXXX sequences (a lone surrogate stays unencodable so the
+        # documented pending/fallback path still runs).
+        line = _JSON_LINE_SEPARATOR_RE.sub(
+            lambda match: "\\u%04x" % ord(match.group(0)), line
+        )
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(line + "\n")
             handle.flush()
@@ -1634,16 +1796,17 @@ class RecoveryJournal:
         if self.fallback_directory is None:
             return
         try:
-            self.fallback_directory.mkdir(parents=True, exist_ok=True)
-            _atomic_write_text(
-                self._fallback_manifest_path(),
-                json.dumps(
-                    _json_safe(dict(manifest)),
-                    indent=2,
-                    sort_keys=True,
-                    allow_nan=False,
-                ),
-            )
+            with self._journal_write_lock():
+                self.fallback_directory.mkdir(parents=True, exist_ok=True)
+                _atomic_write_text(
+                    self._fallback_manifest_path(),
+                    json.dumps(
+                        _json_safe(dict(manifest)),
+                        indent=2,
+                        sort_keys=True,
+                        allow_nan=False,
+                    ),
+                )
         except (OSError, TypeError, ValueError) as exc:
             self._record_audit_error("JOURNAL_MANIFEST_FALLBACK_FAILED", exc)
 
@@ -1687,7 +1850,7 @@ class RecoveryJournal:
         Counterexample: this never retries forever; each call makes one attempt
         per pending record and leaves the rest pending.
         """
-        with self._lock:
+        with self._journal_write_lock():
             if not self.pending:
                 return 0
             pending = list(self.pending)
@@ -1780,13 +1943,14 @@ class RecoveryJournal:
                     break
         self.status = canonical_status
         try:
-            self.directory.mkdir(parents=True, exist_ok=True)
-            _atomic_write_text(
-                self.run_path,
-                json.dumps(
-                    _json_safe(manifest), indent=2, sort_keys=True, allow_nan=False
-                ),
-            )
+            with self._journal_write_lock():
+                self.directory.mkdir(parents=True, exist_ok=True)
+                _atomic_write_text(
+                    self.run_path,
+                    json.dumps(
+                        _json_safe(manifest), indent=2, sort_keys=True, allow_nan=False
+                    ),
+                )
         except (OSError, TypeError, ValueError, RecursionError) as exc:
             self._record_audit_error("JOURNAL_FINALIZE_FAILED", exc)
             self._fallback_manifest(manifest)
@@ -1805,32 +1969,36 @@ class RecoveryJournal:
         paths = [self.events_path]
         if self.fallback_directory is not None:
             paths.append(self._fallback_events_path())
-        for path in paths:
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            # Track the occurrence index within this file: two identical
-            # lines without an event_id in the SAME file are distinct records,
-            # while the same line in the fallback mirror still deduplicates by
-            # its occurrence index across files.
-            line_counts: Dict[str, int] = {}
-            for line_number, line in enumerate(text.splitlines()):
+        with self._journal_write_lock():
+            for path in paths:
                 try:
-                    entry = json.loads(line)
-                except (ValueError, RecursionError):
-                    # A deeply nested line is malformed journal input, not a
-                    # reason to crash the reader; the documented contract is
-                    # to skip such lines.
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
                     continue
-                if isinstance(entry, dict):
-                    event_id = str(entry.get("event_id") or "")
-                    if event_id:
-                        seen.setdefault(event_id, entry)
-                    else:
-                        occurrence = line_counts.get(line, 0)
-                        line_counts[line] = occurrence + 1
-                        seen.setdefault(("line", line, occurrence), entry)
+                # Track the occurrence index within this file: two identical
+                # lines without an event_id in the SAME file are distinct records,
+                # while the same line in the fallback mirror still deduplicates by
+                # its occurrence index across files.
+                line_counts: Dict[str, int] = {}
+                # Journal records are newline-delimited JSON; split only on
+                # '\n' because str.splitlines() also splits on Unicode line
+                # separators that json.dumps may have emitted raw.
+                for line_number, line in enumerate(text.split("\n")):
+                    try:
+                        entry = json.loads(line)
+                    except (ValueError, RecursionError):
+                        # A deeply nested line is malformed journal input, not a
+                        # reason to crash the reader; the documented contract is
+                        # to skip such lines.
+                        continue
+                    if isinstance(entry, dict):
+                        event_id = str(entry.get("event_id") or "")
+                        if event_id:
+                            seen.setdefault(event_id, entry)
+                        else:
+                            occurrence = line_counts.get(line, 0)
+                            line_counts[line] = occurrence + 1
+                            seen.setdefault(("line", line, occurrence), entry)
         return sorted(
             seen.values(),
             key=lambda item: (record_sequence(item), str(item.get("event_id") or "")),
@@ -1853,6 +2021,37 @@ def _neutralize_markers(text: str) -> str:
         .replace("<!-- /recovery-run:", "&lt;!-- /recovery-run:")
         .replace("<!-- recovery-run:", "&lt;!-- recovery-run:")
     )
+
+
+def _neutralize_orphan_starts(text: str, start: str, end: str) -> str:
+    """Escape start markers of this run id that have no matching end marker.
+
+    A truncated/hand-edited report can contain an orphan start before later
+    run sections; pairing it with the end marker of a section appended during
+    an earlier upsert made a later upsert swallow every intervening section.
+    """
+    if not start or start == end:
+        return text
+    pattern = re.compile(re.escape(start) + "|" + re.escape(end))
+    orphan_positions: List[int] = []
+    open_position: Optional[int] = None
+    for match in pattern.finditer(text):
+        if match.group(0) == start:
+            if open_position is not None:
+                orphan_positions.append(open_position)
+            open_position = match.start()
+        elif open_position is not None:
+            open_position = None
+    if open_position is not None:
+        orphan_positions.append(open_position)
+    if not orphan_positions:
+        return text
+    escaped = _neutralize_markers(start)
+    for position in reversed(orphan_positions):
+        text = (
+            text[:position] + escaped + text[position + len(start) :]
+        )
+    return text
 
 
 #: Serialises every MarkdownReport read-modify-write in this process.  The
@@ -1939,16 +2138,10 @@ class MarkdownReport:
                     "cannot read recovery report %s: %s" % (self.fallback_path, exc)
                 ) from exc
             else:
-                # A fallback report may carry its own title (e.g.
-                # "Recovery report (fallback)").  The primary report created
-                # from it must use the primary report's title, not inherit
-                # the fallback heading.
-                if text.startswith("# "):
-                    first, separator, rest = text.partition("\n")
-                    if first[2:].strip() != self.title:
-                        text = "# %s%s%s" % (
-                            self.title, separator, rest
-                        )
+                # Keep the fallback report's own heading (for example
+                # "Recovery report (fallback)") in read(): a later write to the
+                # fallback must not rewrite it to the primary title.  The
+                # primary heading is substituted only when writing self.path.
                 return text
         if primary_error is not None:
             raise ReportWriteError(
@@ -1979,6 +2172,7 @@ class MarkdownReport:
         section = "%s\n%s\n%s" % (start, body.rstrip(), end)
         with _report_write_lock(self.path):
             text = self.read() or "# %s\n" % self.title
+            text = _neutralize_orphan_starts(text, start, end)
             start_index = text.find(start)
             end_index = (
                 text.find(end, start_index + len(start))
@@ -2059,6 +2253,14 @@ class MarkdownReport:
                 self._write(text)
             return changed
 
+    def _primary_title_text(self, text: str) -> str:
+        """Use the primary report's title for a report being written to it."""
+        if text.startswith("# "):
+            first, separator, rest = text.partition("\n")
+            if first[2:].strip() != self.title:
+                return "# %s%s%s" % (self.title, separator, rest)
+        return text
+
     def _write(self, text: str) -> Path:
         try:
             # A report may only be written where its directory already exists.
@@ -2069,7 +2271,7 @@ class MarkdownReport:
                 raise FileNotFoundError(
                     "recovery report directory does not exist: %s" % self.path.parent
                 )
-            _atomic_write_text(self.path, text)
+            _atomic_write_text(self.path, self._primary_title_text(text))
             return self.path
         except (OSError, UnicodeError) as exc:
             if self.fallback_path is None:
@@ -2079,7 +2281,8 @@ class MarkdownReport:
             try:
                 # The fallback path gets the same parent-exists check as the
                 # primary: _atomic_write_text would otherwise create a
-                # mistyped fallback directory tree.
+                # mistyped fallback directory tree.  Its own heading is
+                # preserved here (only a primary write substitutes the title).
                 if not self.fallback_path.parent.is_dir():
                     raise FileNotFoundError(
                         "recovery report directory does not exist: %s"

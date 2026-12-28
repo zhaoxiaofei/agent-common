@@ -58,17 +58,22 @@ def _invalid_port_is_credential_shaped(
     netloc: str, authority_reason: str = ""
 ) -> bool:
     """Whether a non-numeric port spelling looks like a credential."""
-    if authority_reason:
-        return True
-    _host, separator, port_text = str(netloc or "").rpartition(":")
-    if not separator or not port_text:
-        return False
-    if port_text.isascii() and port_text.isdigit():
-        return False
-    # A plain lowercase word (``host:bad``) is a diagnostic port typo, not a
-    # secret; mixed-case, digit-bearing or punctuation-bearing spellings are
-    # masked.
-    return not (port_text.isalpha() and port_text.islower())
+    return _redaction._invalid_port_is_credential_shaped(
+        netloc, authority_reason
+    )
+
+
+def _host_validation_problem(host: str) -> str:
+    """Why ``host`` is not a usable DNS/IPv6 host name, or ``""``."""
+    text = str(host or "")
+    if any(
+        character.isspace()
+        or ord(character) < 0x20
+        or ord(character) == 0x7F
+        for character in text
+    ):
+        return "host contains whitespace or control characters"
+    return ""
 
 
 def _authority_credential_reason(
@@ -653,6 +658,9 @@ def _stored_endpoint_problem(url: str) -> str:
         return str(exc)
     if not host:
         return "not a URL with a host"
+    host_problem = _host_validation_problem(host)
+    if host_problem:
+        return host_problem
     if host in ("<redacted>",) or (
         host.startswith("<") and host.endswith(">")
     ):
@@ -756,6 +764,12 @@ def endpoint_base(url: str) -> str:
     ):
         raise config_error(
             "--agent-model endpoint %r has no usable host" % safe
+        )
+    host_problem = _host_validation_problem(host)
+    if host_problem:
+        raise config_error(
+            "--agent-model endpoint %r has an invalid host: %s"
+            % (safe, host_problem)
         )
     host_authority = parsed.netloc.rsplit("@", 1)[-1]
     authority_problem = _authority_credential_reason(

@@ -270,10 +270,13 @@ def _redacted(value: Any) -> Any:
         from agent_common.model_runtime import _credential_key, redact_endpoint_url
 
         safe = redact_endpoint_url(value)
-        parsed = urllib.parse.urlsplit(value)
+        try:
+            query = urllib.parse.urlsplit(value).query
+        except ValueError:
+            query = ""
         kept = []
         for key, item in urllib.parse.parse_qsl(
-            parsed.query.replace(";", "&"), keep_blank_values=True
+            query.replace(";", "&"), keep_blank_values=True
         ):
             decoded_key = _redaction._decode_repeated(key)
             decoded_value = _redaction._decode_repeated(item)

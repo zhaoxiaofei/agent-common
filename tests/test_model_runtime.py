@@ -1817,5 +1817,187 @@ class _Fixes20261215ModelRuntimeTests(unittest.TestCase):
             self.assertIn(name, doc)
 
 
+class _VerifiedModelRuntimeFixes20261227Tests(unittest.TestCase):
+    """Regression cases for the 2026-12-27 verified model-runtime findings."""
+
+    def test_raw_endpoint_override_ignores_the_named_family_env(self):
+        selection = model_runtime.AgentSelection(
+            harness="dsh", model="qwen38-27b"
+        )
+        with mock.patch.dict(
+            os.environ, {"PAPER_QWEN_BASE_URL": "not-a-url"}, clear=True
+        ):
+            patch = model_runtime.dsh_patch_text(
+                selection, raw_model="https://other.example/v1"
+            )
+        self.assertIn("other.example", patch)
+
+    def test_query_named_endpoint_model_probes_context_like_model_name(self):
+        query_selection = model_runtime.AgentSelection(
+            harness="dsh", model="https://host/v1?model=x"
+        )
+        named_selection = model_runtime.AgentSelection(
+            harness="dsh", model="https://host/v1", model_name="x"
+        )
+        with mock.patch.object(
+            model_runtime,
+            "_endpoint_catalog",
+            return_value=[{"id": "x", "context_length": 200000}],
+        ):
+            query_result = model_runtime.resolve_endpoint_model(query_selection)
+            named_result = model_runtime.resolve_endpoint_model(named_selection)
+        self.assertEqual(query_result[0], "x")
+        self.assertEqual(query_result[1], 200000)
+        self.assertEqual(query_result, named_result)
+
+    def test_compaction_proxy_target_rejects_credential_overrides(self):
+        from agent_common import proxy
+
+        selection = model_runtime.AgentSelection(
+            harness="dsh", model="dots3-note-preview"
+        )
+        for raw in (
+            "https://user:pw@host/v1",
+            "https://host/v1?api_key=SECRET",
+            "https://host/v1/api_key=SECRET",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    proxy.compaction_proxy_target(
+                        selection, base_url_override=raw
+                    ),
+                    "",
+                )
+        self.assertEqual(
+            proxy.compaction_proxy_target(
+                selection,
+                base_url_override="https://h/v1/chat/completions",
+            ),
+            "https://h/v1",
+        )
+
+    def test_base_url_override_is_rejected_on_routes_that_ignore_it(self):
+        for model in ("gpt-sol", "claude-opus", "deepseek-flash"):
+            with self.subTest(model=model):
+                selection = model_runtime.resolve_agent_selection(
+                    harness="dsh", model=model
+                )
+                with self.assertRaises(model_runtime.ConfigError) as caught:
+                    model_runtime.dsh_patch_text(
+                        selection,
+                        base_url_override="https://proxy.example/v1",
+                    )
+                self.assertIn("base_url_override", str(caught.exception))
+
+    def test_prep_json_rejects_non_string_object_keys(self):
+        for value in ({1: "x"}, {"outer": {2: "x"}}):
+            with self.subTest(value=value):
+                with self.assertRaises(model_runtime.ConfigError):
+                    model_runtime.parse_prep_json(value)
+        self.assertEqual(
+            model_runtime.parse_prep_json({"temperature": 0}),
+            {"temperature": 0},
+        )
+
+    def test_chunked_upstream_response_streams_before_eof(self):
+        import time
+
+        release = threading.Event()
+
+        class SlowChunked(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                self.rfile.read(
+                    int(self.headers.get("Content-Length") or 0)
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"6\r\ndata: \r\n")
+                self.wfile.flush()
+                try:
+                    release.wait(timeout=4.0)
+                    self.wfile.write(b"5\r\nhello\r\n0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+
+        upstream = _start_server(SlowChunked)
+        base, error = model_runtime.start_prep_proxy(
+            "http://127.0.0.1:%d/v1" % upstream.server_address[1], {}
+        )
+        self.assertEqual(error, "")
+        try:
+            host, port = _host_port(base)
+            connection = http.client.HTTPConnection(host, port, timeout=2.0)
+            started = time.monotonic()
+            connection.request(
+                "POST", "/v1/chat/completions", body=b"{}"
+            )
+            response = connection.getresponse()
+            first = response.read1(6)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 1.5)
+            self.assertEqual(first, b"data: ")
+            release.set()
+            self.assertEqual(response.read(), b"hello")
+            connection.close()
+        finally:
+            release.set()
+            model_runtime.stop_prep_proxy(base)
+            _stop_server(upstream)
+
+
+class _RepairCatalogMetadataParityTests(unittest.TestCase):
+    """Regression cases for the 2026-12-28 repair round (R03)."""
+
+    def test_overlay_rejects_missing_checker_required_metadata(self):
+        from agent_common import catalog
+
+        source = (
+            Path(__file__).resolve().parents[1]
+            / "agent_common"
+            / "model_catalog.json"
+        )
+        base = json.loads(source.read_text(encoding="utf-8"))
+        table = {
+            entry["id"]: {"id": entry["id"], "context_window": 1, "max_tokens": 1}
+            for entry in base["models"]
+        }
+        mutations = (
+            ("missing source", lambda entry: entry.pop("source", None)),
+            ("empty source", lambda entry: entry.__setitem__("source", [])),
+            ("missing name", lambda entry: entry.pop("name", None)),
+            ("blank name", lambda entry: entry.__setitem__("name", " ")),
+            (
+                "missing verified_at",
+                lambda entry: entry.pop("verified_at", None),
+            ),
+            (
+                "bad verified_at",
+                lambda entry: entry.__setitem__("verified_at", "not-a-date"),
+            ),
+        )
+        for label, mutate in mutations:
+            document = json.loads(json.dumps(base))
+            for entry in document["models"]:
+                if entry["id"] == "qwen3.8-27b":
+                    mutate(entry)
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "model_catalog.json"
+                path.write_text(json.dumps(document), encoding="utf-8")
+                with self.assertRaises(model_runtime.ConfigError):
+                    catalog.overlay_catalog(
+                        {key: dict(value) for key, value in table.items()},
+                        path,
+                        missing_is_fatal=True,
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

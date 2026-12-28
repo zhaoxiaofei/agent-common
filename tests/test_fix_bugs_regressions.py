@@ -4310,6 +4310,12 @@ class VerifiedFindingsWave20261226Tests(unittest.TestCase):
         self.assertEqual(
             model_runtime.effective_agent_model(
                 ["dsh", "--profile", "headless", "--model=--json"]
+            )["name"],
+            "--json",
+        )
+        self.assertEqual(
+            model_runtime.effective_agent_model(
+                ["dsh", "--profile", "headless", "--model", "--json"]
             )["source"],
             "dsh profile",
         )
@@ -4569,7 +4575,11 @@ class VerifiedFindingsWave20261226Tests(unittest.TestCase):
             report = recovery.MarkdownReport(
                 primary, fallback_path=fallback, title="Recovery report"
             )
-            self.assertTrue(report.read().startswith("# Recovery report\n"))
+            # read() preserves the fallback's own heading for a later fallback
+            # write; the primary copy gets the primary title in _write().
+            self.assertTrue(
+                report.read().startswith("# Recovery report (fallback)\n")
+            )
             report.upsert_section("r1", "body")
             text = primary.read_text(encoding="utf-8")
             self.assertTrue(text.startswith("# Recovery report\n"))

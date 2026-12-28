@@ -18,6 +18,7 @@ Counterexample:
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 from pathlib import Path
@@ -52,6 +53,73 @@ _CATALOG_DEFAULT_LEVELS = frozenset(
     # until the completion budget runs out must be able to declare "off".
     {"none", "off", "minimal", "low", "medium", "high", "xhigh", "max"}
 )
+
+#: Evidence fields every served default must record
+#: (``check_model_catalog.LEVEL_EVIDENCE_FIELDS`` pins the same contract).
+_LEVEL_EVIDENCE_FIELDS = (
+    "measured_at",
+    "method",
+    "observations",
+    "counterevidence",
+)
+
+
+def _reasoning_evidence_problem(
+    name: str, entry: Dict[str, Any], path: Path
+) -> str:
+    """Why a served default lacks its measurement record, or ``""``."""
+    evidence = entry.get("default_reasoning_evidence")
+    if not isinstance(evidence, dict):
+        return (
+            "model %r: default_reasoning_level %r has no "
+            "default_reasoning_evidence object; a served default is a "
+            "measurement, not a literal in %s"
+            % (name, entry.get("default_reasoning_level"), path)
+        )
+    for field in _LEVEL_EVIDENCE_FIELDS:
+        value = evidence.get(field)
+        if not isinstance(value, str) or not value.strip():
+            return (
+                "model %r: default_reasoning_evidence is missing a "
+                "non-empty %r in %s" % (name, field, path)
+            )
+    measured_at = evidence.get("measured_at")
+    try:
+        datetime.date.fromisoformat(measured_at)
+    except (TypeError, ValueError):
+        return (
+            "model %r: default_reasoning_evidence measured_at %r is not a "
+            "date in %s" % (name, measured_at, path)
+        )
+    return ""
+
+
+def _entry_metadata_problem(
+    name: str, entry: Dict[str, Any], path: Path
+) -> str:
+    """Why an entry lacks the provenance metadata the checker requires, or ``""``."""
+    sources = entry.get("source")
+    if (
+        not isinstance(sources, list)
+        or not sources
+        or not all(isinstance(item, str) and item.strip() for item in sources)
+    ):
+        return "model %r: missing source provenance in %s" % (name, path)
+    model_name = entry.get("name")
+    if not isinstance(model_name, str) or not model_name.strip():
+        return "model %r: name must be a non-empty string in %s" % (name, path)
+    verified_at = entry.get("verified_at")
+    if not isinstance(verified_at, str) or not verified_at.strip():
+        return "model %r: missing verified_at in %s" % (name, path)
+    try:
+        datetime.date.fromisoformat(verified_at)
+    except ValueError:
+        return (
+            "model %r: verified_at %r is not a date in %s"
+            % (name, verified_at, path)
+        )
+    return ""
+
 
 def overlay_catalog(
     models: Dict[str, Dict[str, Any]], path: Path, *, missing_is_fatal: bool
@@ -131,6 +199,9 @@ def overlay_catalog(
                             path,
                         )
                     )
+            metadata_problem = _entry_metadata_problem(name, facts, path)
+            if metadata_problem:
+                raise config_error(metadata_problem)
             context_window = facts["context_window"]
             max_tokens = facts["max_tokens"]
             if max_tokens <= 0 or context_window <= max_tokens:
@@ -191,6 +262,11 @@ def overlay_catalog(
                             path,
                         )
                     )
+                evidence_problem = _reasoning_evidence_problem(
+                    name, facts, path
+                )
+                if evidence_problem:
+                    raise config_error(evidence_problem)
                 update["default_reasoning_level"] = default_level
             # The catalog is also the one source for the provider route: the
             # runtime used to keep separate QWEN_/DOTS_ base-URL and key-env

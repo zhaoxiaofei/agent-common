@@ -267,5 +267,44 @@ class _Fixes20261215AgentFailureDocTests(unittest.TestCase):
         self.assertNotIn("transport (TRANSPORT, retryable)", doc)
 
 
+class _VerifiedDshEventFixes20261227Tests(unittest.TestCase):
+    """Regression cases for the 2026-12-27 verified dsh-event findings."""
+
+    def test_primitive_failure_reason_is_classified_and_preserved(self):
+        failure = dsh_events.classify_turn_end(
+            {
+                "type": "turn_end",
+                "status": "error",
+                "reason": "HTTP 503 service unavailable",
+            }
+        )
+        self.assertEqual(failure.kind, dsh_events.FAILURE_CAPACITY)
+        self.assertTrue(failure.retryable)
+        self.assertIn("HTTP 503", failure.message)
+        timeout = dsh_events.classify_turn_end(
+            {
+                "type": "turn_end",
+                "status": "error",
+                "reason": "transport timeout",
+            }
+        )
+        self.assertTrue(timeout.retryable)
+        self.assertEqual(dsh_events.turn_end_error("boom"), "boom")
+        self.assertEqual(dsh_events.turn_end_error(None), "")
+
+    def test_one_line_strips_c1_controls(self):
+        self.assertEqual(dsh_events._one_line("a\u0085b"), "a b")
+
+
+class _RepairDshEventFixes20261228Tests(unittest.TestCase):
+    """Regression cases for the 2026-12-28 repair round (R02)."""
+
+    def test_falsy_non_mapping_reasons_have_no_error_message(self):
+        for reason in (None, False, 0, [], {}):
+            with self.subTest(reason=reason):
+                self.assertEqual(turn_end_error(reason), "")
+        self.assertEqual(turn_end_error("boom"), "boom")
+
+
 if __name__ == "__main__":
     unittest.main()

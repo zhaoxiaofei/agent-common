@@ -555,5 +555,184 @@ class _Fixes20261215RedactionTests(unittest.TestCase):
         self.assertNotIn("no pairs found", doc)
 
 
+class _VerifiedRedactionFixes20261227Tests(unittest.TestCase):
+    """Regression cases for the 2026-12-27 verified redaction findings."""
+
+    def test_nested_url_credentials_are_redacted_past_the_depth_bound(self):
+        import urllib.parse
+
+        secret = "SECRET123"
+        nested = "api_key=" + secret
+        for _ in range(6):
+            nested = "https://h/v1?q=" + urllib.parse.quote(nested, safe="")
+        self.assertNotIn(secret, recovery.redact_text(nested))
+        self.assertNotIn(
+            secret, json.dumps(recovery.redact_value({"x": nested}))
+        )
+        safe, found = endpoint.split_endpoint_credentials(nested)
+        self.assertNotIn(secret, safe)
+        self.assertEqual(found, secret)
+
+    def test_bracketed_authority_credentials_are_scrubbed(self):
+        import check_cross_repo_consistency
+        import check_model_catalog
+
+        for url in (
+            "https://[::1]:SECRET/v1",
+            "https://[bad:SECRET/v1",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(model_runtime.ConfigError) as caught:
+                    endpoint.endpoint_base(url)
+                self.assertNotIn("SECRET", str(caught.exception))
+                self.assertNotIn("SECRET", endpoint.redact_endpoint_url(url))
+                safe, _secret = endpoint.split_endpoint_credentials(url)
+                self.assertNotIn("SECRET", safe)
+                self.assertNotIn("SECRET", recovery.redact_text(url))
+                self.assertNotIn("SECRET", check_model_catalog._redacted_url(url))
+                self.assertNotIn(
+                    "SECRET", check_cross_repo_consistency._redacted(url)
+                )
+        self.assertEqual(
+            endpoint.endpoint_base("https://[2001:db8::1]:8080/v1"),
+            "https://[2001:db8::1]:8080/v1",
+        )
+
+    def test_colon_backslash_tab_credential_keys_are_credentials(self):
+        import urllib.parse
+
+        import check_model_catalog
+
+        for key in ("db:password", "db\\password", "db\tpassword"):
+            with self.subTest(key=key):
+                self.assertTrue(redaction.credential_key(key))
+                safe, secret = endpoint.split_endpoint_credentials(
+                    "https://h/v1?%s=SECRET"
+                    % urllib.parse.quote(key, safe="")
+                )
+                self.assertNotIn("SECRET", safe)
+                self.assertEqual(secret, "SECRET")
+                self.assertTrue(
+                    endpoint.endpoint_credentials(
+                        "https://h/v1?%s=SECRET"
+                        % urllib.parse.quote(key, safe="")
+                    )
+                )
+                self.assertEqual(
+                    recovery.redact_value({key: "SECRET"})[key], "<redacted>"
+                )
+                self.assertEqual(
+                    model_runtime.redact_prep_object({key: "SECRET"})[key],
+                    "[REDACTED]",
+                )
+        self.assertNotIn(
+            "SECRET",
+            check_model_catalog._redacted_url(
+                "https://h/v1?db%3Apassword=SECRET"
+            ),
+        )
+
+    def test_numeric_assignments_masked_while_url_host_ports_preserved(self):
+        for text in (
+            "password:1234",
+            "token:9999=SECRET",
+            "api_key:443",
+            "secret:65535",
+        ):
+            with self.subTest(text=text):
+                self.assertNotIn("SECRET", recovery.redact_text(text))
+                self.assertNotIn("1234", recovery.redact_text("password:1234"))
+                self.assertIn("<redacted>", recovery.redact_text(text))
+        for text in (
+            "https://auth:8080/v1",
+            "https://host/v1/auth:8080/x",
+            "auth:8080/v1",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(recovery.redact_text(text), text)
+
+    def test_authorization_suffix_keys_are_credentials_everywhere(self):
+        import check_model_catalog
+
+        for key in ("x_myauthorization", "X-MyAuthorization"):
+            with self.subTest(key=key):
+                self.assertTrue(redaction.credential_key(key))
+                self.assertTrue(
+                    redaction.query_carries_credential("%s=SECRET" % key)
+                )
+                self.assertTrue(
+                    llm_retry._query_carries_credential("%s=SECRET" % key)
+                )
+                self.assertTrue(
+                    endpoint.endpoint_credentials("https://h/v1?%s=SECRET" % key)
+                )
+                safe, secret = endpoint.split_endpoint_credentials(
+                    "https://h/v1?%s=SECRET" % key
+                )
+                self.assertNotIn("SECRET", safe)
+                self.assertEqual(secret, "SECRET")
+                self.assertEqual(
+                    model_runtime.redact_prep_object(
+                        {"name": key, "value": "plainsecret"}
+                    )["value"],
+                    "[REDACTED]",
+                )
+                self.assertNotIn(
+                    "SECRET",
+                    check_model_catalog._redacted_url(
+                        "https://h/v1?%s=SECRET" % key
+                    ),
+                )
+
+    def test_deeply_encoded_mapping_key_fails_closed(self):
+        import functools
+
+        key = functools.reduce(
+            lambda text, _layer: text.replace("%", "%25"),
+            range(69),
+            "api%5Fkey",
+        )
+        self.assertTrue(redaction.credential_key(key))
+        self.assertNotIn(
+            "SECRET", json.dumps(recovery.redact_value({key: "SECRET"}))
+        )
+        self.assertNotIn(
+            "SECRET", json.dumps(model_runtime.redact_prep_object({key: "SECRET"}))
+        )
+
+    def test_equals_cli_value_and_single_dash_redaction(self):
+        self.assertTrue(
+            model_runtime.effective_agent_model(
+                ["dsh", "--endpoint", "https://h/v1", "--api-key=-abc"]
+            )["api_key_set"]
+        )
+        self.assertEqual(
+            model_runtime.effective_agent_model(
+                ["dsh", "--harness", "dsh", "--model=--weird"]
+            )["name"],
+            "--weird",
+        )
+        for text in (
+            "run --api-key -abc",
+            "run --password -secret",
+            "--authorization -x",
+        ):
+            with self.subTest(text=text):
+                self.assertNotIn("-abc", recovery.redact_text(text))
+                self.assertNotIn("-secret", recovery.redact_text(text))
+                self.assertIn("<redacted>", recovery.redact_text(text))
+        self.assertEqual(
+            recovery.redact_text("run --api-key --verbose"),
+            "run --api-key --verbose",
+        )
+
+    def test_endpoint_host_whitespace_is_rejected(self):
+        for url in ("https://bad host/v1", "https://host /v1"):
+            with self.subTest(url=url):
+                with self.assertRaises(model_runtime.ConfigError):
+                    endpoint.endpoint_base(url)
+                self.assertTrue(endpoint._stored_endpoint_problem(url))
+
+
 if __name__ == "__main__":
     unittest.main()

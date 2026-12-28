@@ -376,13 +376,19 @@ def write_manifest(
         document["repos"] = [_manifest_row(row) for row in components]
         temporary = None
         try:
+            try:
+                rendered = json.dumps(
+                    document, indent=2, sort_keys=False, allow_nan=False
+                )
+            except (TypeError, ValueError) as exc:
+                raise config_error(
+                    "the component manifest is not valid JSON: %s" % exc
+                ) from None
             fd, temporary = tempfile.mkstemp(
                 prefix=path.name + ".", suffix=".tmp", dir=os.fspath(root)
             )
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(
-                    json.dumps(document, indent=2, sort_keys=False) + "\n"
-                )
+                handle.write(rendered + "\n")
             os.replace(temporary, path)
         finally:
             # A failed os.replace (for example the destination is a directory)

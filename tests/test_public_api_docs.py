@@ -74,6 +74,30 @@ class PublicApiDocumentationTests(unittest.TestCase):
         ]
         self.assertEqual(missing, [], "modules missing from API.md: %r" % missing)
 
+    def test_every_public_function_and_class_is_in_the_api_symbol_index(self):
+        """The supported-surface document must list every public symbol."""
+        text = ((Path(__file__).resolve().parents[1] / "API.md")).read_text(
+            encoding="utf-8"
+        )
+        missing = []
+        for module in MODULES:
+            module_name = module.__name__.rsplit(".", 1)[-1]
+            for name, obj in inspect.getmembers(module):
+                if name.startswith("_"):
+                    continue
+                if not (
+                    inspect.isfunction(obj) or inspect.isclass(obj)
+                ):
+                    continue
+                if getattr(obj, "__module__", None) != module.__name__:
+                    continue
+                qualified = "%s.%s" % (module_name, name)
+                if qualified not in text:
+                    missing.append(qualified)
+        self.assertEqual(
+            missing, [], "public symbols missing from API.md: %r" % missing
+        )
+
 
     def test_the_readme_default_level_table_matches_the_catalog(self):
         """The documented defaults are the catalog's, not a hand-copied table.

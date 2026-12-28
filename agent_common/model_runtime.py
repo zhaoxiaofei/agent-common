@@ -1854,12 +1854,12 @@ def resolve_endpoint_model(
     """
     if not selection.is_endpoint:
         return "", None, ""
-    if selection.model_name:
+    def _optional_context(model_name: str) -> Optional[int]:
         if not probe:
-            return selection.model_name, None, ""
+            return None
         key = _endpoint_request_key(
-        selection, api_key, endpoint_api_key_env=endpoint_api_key_env
-    )
+            selection, api_key, endpoint_api_key_env=endpoint_api_key_env
+        )
         try:
             entries = _endpoint_catalog(
                 _normalized_patch_base_url(str(selection.model or "")), key
@@ -1867,11 +1867,18 @@ def resolve_endpoint_model(
         except _EndpointProbeError:
             # The caller named the model explicitly, so a probe failure only
             # costs the optional context window.
-            return selection.model_name, None, ""
-        return selection.model_name, _endpoint_context(entries, selection.model_name), ""
+            return None
+        return _endpoint_context(entries, model_name)
+
+    if selection.model_name:
+        return (
+            selection.model_name,
+            _optional_context(selection.model_name),
+            "",
+        )
     query_model = endpoint_query_model(str(selection.model or ""))
     if query_model:
-        return query_model, None, ""
+        return query_model, _optional_context(query_model), ""
     if not probe:
         return "default", None, ""
     key = _endpoint_request_key(
@@ -1982,6 +1989,25 @@ def _check_prep_depth(value: Any, depth: int = 0) -> None:
                 _check_prep_depth(item, depth + 1)
 
 
+def _check_prep_keys(value: Any, depth: int = 0) -> None:
+    """Reject non-string object keys in a prep tree (JSON objects need strings)."""
+    if depth > _MAX_PREP_DEPTH:
+        return
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ConfigError(
+                    "--agent-model-prep-json is not valid JSON: object keys "
+                    "must be strings"
+                )
+            if isinstance(item, (Mapping, list, tuple)):
+                _check_prep_keys(item, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, (Mapping, list, tuple)):
+                _check_prep_keys(item, depth + 1)
+
+
 def _freeze_prep(value: Any, _depth: int = 0) -> Any:
     """A recursively frozen, deep-copied ``prep_json`` tree.
 
@@ -2032,6 +2058,7 @@ def parse_prep_json(value: Any) -> Dict[str, Any]:
             raise ConfigError(
                 "--agent-model-prep-json is not valid JSON: %s" % exc
             ) from None
+        _check_prep_keys(value)
         _check_prep_depth(value)
         return value
     try:
@@ -2835,10 +2862,6 @@ def dsh_patch_text(
         pair_problem = _pair_problem(selection.harness, candidate_model)
         if pair_problem:
             raise ConfigError(pair_problem)
-    settings = _provider_family_settings(selection)
-    family = settings["family"]
-    raw_info: Dict[str, Any] = {}
-    raw_endpoint = bool(raw_model) and agent_model_is_endpoint(str(raw_model))
     if raw_model and selection.model is not None and not selection.is_default:
         # A named selection already fixes the provider family.  A raw model
         # from a different known family cannot run on that harness (the same
@@ -2860,6 +2883,14 @@ def dsh_patch_text(
                         _redacted_endpoint_text(str(raw_model)) or "",
                     )
                 )
+    # Resolve the effective selection (raw endpoint/catalog override) before
+    # evaluating provider settings: a malformed environment for the overridden
+    # named family must not fail a valid raw endpoint run.
+    effective_selection = _effective_selection(selection, raw_model)
+    settings = _provider_family_settings(effective_selection)
+    family = settings["family"]
+    raw_info: Dict[str, Any] = {}
+    raw_endpoint = bool(raw_model) and agent_model_is_endpoint(str(raw_model))
     if raw_model and (
         selection.is_default
         or selection.model is None
@@ -3132,6 +3163,10 @@ def dsh_patch_text(
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
     if family == "deepseek":
+        if base_url_override:
+            raise ConfigError(
+                "base_url_override is not supported on the deepseek route"
+            )
         if context_window_override is not None or max_tokens_override is not None:
             _resolve_token_capacities(
                 settings,
@@ -3175,6 +3210,10 @@ def dsh_patch_text(
                 json.dumps(model),
                 json.dumps(effort),
             )
+        )
+    if base_url_override:
+        raise ConfigError(
+            "base_url_override is not supported on the %s route" % family
         )
     if context_window_override is not None or max_tokens_override is not None:
         _resolve_token_capacities(
@@ -3636,17 +3675,21 @@ def effective_agent_model(cmd: Sequence[Any]) -> Dict[str, Any]:
 
     def _arg(name: str, default: str = "") -> str:
         for index, item in enumerate(argv):
+            separate = False
             if item == name:
                 if index + 1 >= len(argv):
                     return default
                 value = argv[index + 1]
+                separate = True
             elif item.startswith(name + "="):
                 value = item[len(name) + 1 :]
             else:
                 continue
             # A value flag followed by another option (``--model --json``) has
             # no model value; recording the option name as the model is wrong.
-            if _redaction._looks_option_like(value):
+            # An explicit ``--flag=value`` is unambiguous and is kept even
+            # when the value starts with a dash (``--api-key=-abc``).
+            if separate and _redaction._looks_option_like(value):
                 return default
             return value
         return default

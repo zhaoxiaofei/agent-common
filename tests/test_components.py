@@ -384,6 +384,19 @@ class _Fixes20261215ManifestTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 components.read_manifest(root)
 
+    def test_write_manifest_rejects_non_finite_extra_metadata(self):
+        import tempfile
+        from pathlib import Path
+
+        from agent_common.errors import ConfigError
+
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                with self.assertRaises(ConfigError):
+                    components.write_manifest(root, [], extra={"n": value})
+                self.assertFalse((root / "repo-commits.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -17,8 +17,10 @@ from agent_common import (
 Every public function and callable method has a docstring with at least one
 `Example` and one `Counterexample`; public properties are documented with the
 same `Example`/`Counterexample` contract, and `test_public_api_docs.py`
-enforces it.  Names beginning with `_` are private and may change without
-notice.
+enforces it.  The complete list of public module-level functions and classes
+is in the public symbol index below, and `test_public_api_docs.py` checks that
+every one is named there.  Names beginning with `_` are private and may change
+without notice.
 
 ## Package identity
 
@@ -353,6 +355,27 @@ Counterexample: application flags belong in `extra_args`, not in
 `patch_path`; the launcher treats the patch argument as a file name.  A
 `session_id` is the exact persisted id and is emitted as the app flag
 `--session-id` before the task args; a missing id starts a fresh session.
+
+## Public symbol index
+
+The complete list of supported public module-level functions and classes is
+below.  Callable methods and properties are documented on their class; names
+beginning with `_` are private and not part of this surface.
+
+- `agent_cli`: `agent_cli.build_dsh_argv`
+- `catalog`: `catalog.overlay_catalog`
+- `chat`: `chat.AnswerProblem`, `chat.classify_answer`, `chat.completion_budget`, `chat.effort_ladder`, `chat.estimated_prompt_tokens`, `chat.finish_reason_error`, `chat.message_text`, `chat.next_lower_effort`, `chat.reasoning_text`
+- `components`: `components.collect_components`, `components.is_git_work_tree`, `components.manifest_problems`, `components.read_manifest`, `components.write_manifest`
+- `dsh_events`: `dsh_events.AgentFailure`, `dsh_events.classify_turn_end`, `dsh_events.is_turn_end`, `dsh_events.line_turn_end_failed`, `dsh_events.parse_event`, `dsh_events.turn_end_error`, `dsh_events.turn_end_failed`
+- `endpoint`: `endpoint.endpoint_base`, `endpoint.endpoint_credentials`, `endpoint.endpoint_query_model`, `endpoint.redact_endpoint_url`, `endpoint.split_endpoint_credentials`
+- `errors`: `errors.ConfigError`, `errors.config_error`
+- `llm_retry`: `llm_retry.ResponseBodyTooLargeError`, `llm_retry.RetryProxy`, `llm_retry.RetrySchedule`, `llm_retry.compaction_basic_yaml`, `llm_retry.default_log`, `llm_retry.dots_compaction`, `llm_retry.dots_dsh_overlay`, `llm_retry.load_policy`, `llm_retry.policy_paths`, `llm_retry.retry_after_seconds`, `llm_retry.retry_policy_yaml`, `llm_retry.start_retry_proxy`, `llm_retry.stop_retry_proxy`
+- `model_runtime`: `model_runtime.AgentSelection`, `model_runtime.agent_choice`, `model_runtime.agent_harness_choice`, `model_runtime.agent_harness_for_model`, `model_runtime.agent_model_choice`, `model_runtime.agent_model_for_harness`, `model_runtime.agent_model_is_endpoint`, `model_runtime.agent_model_label`, `model_runtime.agent_pair_supported`, `model_runtime.agent_selection_label`, `model_runtime.claude_environment`, `model_runtime.claude_model_arg`, `model_runtime.codex_provider_args`, `model_runtime.default_reasoning_level`, `model_runtime.dsh_patch_text`, `model_runtime.effective_agent_model`, `model_runtime.model_fact`, `model_runtime.normalize_agent_model`, `model_runtime.normalize_reasoning_effort`, `model_runtime.pair_from_options`, `model_runtime.parse_prep_json`, `model_runtime.reasoning_effort_override`, `model_runtime.redact_prep_object`, `model_runtime.reload_model_catalog`, `model_runtime.resolve_agent_selection`, `model_runtime.resolve_endpoint_model`, `model_runtime.selection_env`, `model_runtime.selection_problem`
+- `pausetime`: `pausetime.ActiveClock`, `pausetime.communicate`, `pausetime.wait`
+- `proxy`: `proxy.compaction_proxy_target`, `proxy.deep_merge`, `proxy.start_compaction_proxy`, `proxy.start_prep_proxy`, `proxy.stop_compaction_proxy`, `proxy.stop_prep_proxy`
+- `recovery`: `recovery.Diagnostic`, `recovery.FailTierError`, `recovery.FailurePolicy`, `recovery.MarkdownReport`, `recovery.RecoveryController`, `recovery.RecoveryJournal`, `recovery.RecoveryPolicyError`, `recovery.RecoveryRecord`, `recovery.RecoveryResult`, `recovery.ReportWriteError`, `recovery.ThresholdExceeded`, `recovery.audit_gaps`, `recovery.diagnostic_code`, `recovery.fail_tier_help`, `recovery.format_diagnostic`, `recovery.new_run_id`, `recovery.normalize_status`, `recovery.parse_fail_tier`, `recovery.record_sequence`, `recovery.recovery_summary_line`, `recovery.redact_text`, `recovery.redact_value`, `recovery.render_commit_section`, `recovery.render_run_markdown`, `recovery.review_required`, `recovery.threshold_failure_message`, `recovery.tier_name`, `recovery.tier_rank`
+- `redaction`: `redaction.credential_key`, `redaction.load_vocabulary`, `redaction.normalize_key`, `redaction.query_carries_credential`, `redaction.query_pairs`, `redaction.vocabulary_json`
+- `testperf`: `testperf.dispatch_order`, `testperf.durations_path`, `testperf.is_tmpfs`, `testperf.load_durations`, `testperf.median_of`, `testperf.point_tmpdir_at_scratch`, `testperf.save_durations`, `testperf.scratch_root`
 
 ## Compatibility
 

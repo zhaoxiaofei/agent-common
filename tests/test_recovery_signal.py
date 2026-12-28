@@ -371,5 +371,169 @@ class _Fixes20261215RecoveryTests(unittest.TestCase):
             self.assertEqual(len(journal.records()), 2)
 
 
+class _VerifiedRecoveryFixes20261227Tests(unittest.TestCase):
+    """Regression cases for the 2026-12-27 verified recovery findings."""
+
+    def test_unicode_line_separators_round_trip_in_journal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = r.RecoveryJournal(Path(directory) / "rec", "run-1")
+            journal.start()
+            controller = r.RecoveryController(
+                run_id="run-1", journal=journal, logger=lambda line: None
+            )
+            controller.emit(
+                r.Diagnostic(
+                    r.TIER_WARNING,
+                    "BAD",
+                    "op",
+                    "problem",
+                    context={"note": "a\u2028b\u2029c\u0085d"},
+                ),
+                recovery_action="retry",
+                outcome="degraded",
+                omissions=["x"],
+                affected_outputs=["y"],
+                validation="v",
+                human_review=True,
+            )
+            self.assertEqual(len(journal.records()), 1)
+            self.assertEqual(journal.finalize("completed")["status"], "partial")
+        self.assertEqual(r._one_line("a\u0085b"), "a b")
+
+    def test_fallback_report_title_is_preserved_on_fallback_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            primary = root / "missing-parent" / "RECOVERY.md"
+            fallback = root / "fb" / "RECOVERY.md"
+            fallback.parent.mkdir()
+            fallback.write_text(
+                "# Recovery report (fallback)\n\n"
+                "<!-- recovery-run:r1 -->\nold\n<!-- /recovery-run:r1 -->\n",
+                encoding="utf-8",
+            )
+            report = r.MarkdownReport(
+                primary, fallback_path=fallback, title="Recovery report"
+            )
+            self.assertTrue(
+                report.read().startswith("# Recovery report (fallback)\n")
+            )
+            report.upsert_section("r2", "body")
+            self.assertTrue(
+                fallback.read_text(encoding="utf-8").startswith(
+                    "# Recovery report (fallback)\n"
+                )
+            )
+
+    def test_orphan_start_marker_does_not_swallow_later_sections(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "RECOVERY.md"
+            path.write_text(
+                "# Recovery report\n\n<!-- recovery-run:rA -->\npartial old\n",
+                encoding="utf-8",
+            )
+            report = r.MarkdownReport(path)
+            report.upsert_section("rB", "body B")
+            report.upsert_section("rA", "body A1")
+            report.upsert_section("rA", "body A2")
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("body B", text)
+            self.assertIn("body A2", text)
+
+    def test_concurrent_process_appenders_keep_unique_event_ids(self):
+        import os
+        import subprocess
+        import sys
+
+        root = Path(__file__).resolve().parents[1]
+        code = (
+            "import sys\n"
+            "from agent_common import recovery\n"
+            "j=recovery.RecoveryJournal(sys.argv[1],'run1'); j.start()\n"
+            "for i in range(15):\n"
+            "    j.append({'code':'C','tier':2,'operation':'op',"
+            "'failure':'f'+sys.argv[2]+str(i),'recovery_action':'a',"
+            "'sequence':i+1})\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            journal_dir = Path(directory) / "rec"
+            env = dict(os.environ)
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONPATH"] = str(root) + os.pathsep + env.get("PYTHONPATH", "")
+            processes = [
+                subprocess.Popen(
+                    [sys.executable, "-c", code, str(journal_dir), tag],
+                    env=env,
+                )
+                for tag in ("A", "B")
+            ]
+            for process in processes:
+                self.assertEqual(process.wait(timeout=30), 0)
+            lines = (journal_dir / "recovery.jsonl").read_text(
+                encoding="utf-8"
+            ).splitlines()
+            records = r.RecoveryJournal(journal_dir, "run1").records()
+            self.assertEqual(len(lines), 30)
+            self.assertEqual(len(records), 30)
+            self.assertEqual(
+                len({record.get("event_id") for record in records}), 30
+            )
+
+    def test_append_keeps_event_id_and_sequence_consistent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = r.RecoveryJournal(directory, "r")
+            journal.start()
+            journal.append({"sequence": 5, "code": "A", "outcome": "recorded"})
+            journal.append(
+                {"event_id": "r-0006", "code": "B", "outcome": "recorded"}
+            )
+            records = journal.records()
+            self.assertEqual(
+                [(item.get("event_id"), item.get("sequence")) for item in records],
+                [("r-0005", 5), ("r-0006", 6)],
+            )
+
+    def test_start_preserves_malformed_previous_manifest_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal_dir = Path(directory) / "rec"
+            journal_dir.mkdir()
+            (journal_dir / "run.json").write_text("{not json", encoding="utf-8")
+            journal = r.RecoveryJournal(journal_dir, "r")
+            self.assertTrue(journal.start())
+            self.assertEqual(
+                (journal_dir / "run.superseded.json").read_text(encoding="utf-8"),
+                "{not json",
+            )
+            self.assertIn(
+                "JOURNAL_MANIFEST_SUPERSEDED",
+                [alert["code"] for alert in journal.audit_errors],
+            )
+
+
+class _RepairRecoveryFixes20261228Tests(unittest.TestCase):
+    """Regression cases for the 2026-12-28 repair round (R01)."""
+
+    def test_pending_event_ids_survive_seed_refresh(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal_dir = Path(directory) / "rec"
+            journal = r.RecoveryJournal(journal_dir, "r")
+            journal.start()
+            os.chmod(journal_dir, 0o500)
+            try:
+                journal.append({"code": "A", "outcome": "recorded"})
+                journal.append(
+                    {"sequence": 1, "code": "B", "outcome": "recorded"}
+                )
+            finally:
+                os.chmod(journal_dir, 0o700)
+            journal.flush_pending()
+            records = journal.records()
+        self.assertEqual(len(records), 2)
+        self.assertEqual(
+            len({item.get("event_id") for item in records}), 2
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

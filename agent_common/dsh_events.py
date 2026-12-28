@@ -21,7 +21,7 @@ SUCCESS_STATUSES = frozenset(
 #: Reason kinds that are unambiguously failures.
 FAILURE_KINDS = frozenset({"error", "failed"})
 
-_LINE_BREAK_RE = _re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
+_LINE_BREAK_RE = _re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 
 
 def _one_line(text: Any) -> str:
@@ -145,8 +145,16 @@ def turn_end_error(reason: Any) -> str:
         A non-failure reason such as ``{"kind":"completed"}`` returns ``""``; the
         caller adds its own fallback text.
     """
-    if not isinstance(reason, Mapping):
+    if reason is None:
         return ""
+    if not isinstance(reason, Mapping):
+        # A primitive reason on a failed turn (``{"status": "error",
+        # "reason": "HTTP 503 ..."}``) is the error message; dropping it lost
+        # both the diagnosis and the retry classification.  A falsy primitive
+        # (``False``, ``0``, ``[]``) carries no message.
+        if not reason:
+            return ""
+        return str(reason).strip()
     kind = str(reason.get("kind") or "").strip().lower()
     # A success kind (or no kind and no error payload) has no error message.  A
     # cancelled/aborted/interrupted reason is a failure too: turn_end_failed
@@ -393,6 +401,10 @@ def classify_turn_end(event: Any) -> Optional[AgentFailure]:
             # here classified a retryable failure as an unknown one.
             text = str(error)
         text = text or str(reason.get("message") or "")
+    elif reason:
+        # ``turn_end_failed`` already treated a failing top-level primitive
+        # reason as a failure; keep its text for classification and persistence.
+        text = turn_end_error(reason)
     text = text or str(event.get("message") or "")
     status = _extract_status(text) or _extract_status(code)
     kind = _classify_text(" ".join([code, text]), status)

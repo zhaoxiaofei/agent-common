@@ -795,5 +795,98 @@ class _Fixes20261215TestGrowthTests(unittest.TestCase):
             )
 
 
+class _VerifiedCheckScriptFixes20261227Tests(unittest.TestCase):
+    """Regression cases for the 2026-12-27 verified checker/catalog findings."""
+
+    def test_measure_counts_async_and_class_tests_not_nested_helpers(self):
+        import check_test_growth
+
+        fixtures = (
+            (
+                "async",
+                "class T:\n    async def test_a(self): pass\n",
+                1,
+            ),
+            (
+                "nested",
+                "class T:\n    def test_b(self):\n"
+                "        def test_inner(): pass\n",
+                1,
+            ),
+            (
+                "module",
+                "async def test_top(): pass\n",
+                1,
+            ),
+        )
+        for name, text, expected in fixtures:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                (Path(directory) / "test_x.py").write_text(
+                    text, encoding="utf-8"
+                )
+                self.assertEqual(
+                    check_test_growth.measure(Path(directory))["cases"],
+                    expected,
+                )
+
+    def test_readable_text_documents_and_returns_none_sentinel(self):
+        import check_test_growth
+
+        with tempfile.TemporaryDirectory() as directory:
+            bad = Path(directory) / "test_bad.py"
+            bad.write_bytes(b"\xff\xfe")
+            self.assertIsNone(check_test_growth._readable_text(bad))
+            self.assertIn(
+                "``None``", check_test_growth._readable_text.__doc__ or ""
+            )
+            self.assertEqual(
+                check_test_growth.unreadable_modules(Path(directory)),
+                ["test_bad.py"],
+            )
+
+    def test_catalog_overlay_rejects_whitespace_host_and_missing_evidence(self):
+        from agent_common import catalog, model_runtime
+
+        base = json.loads(
+            Path("agent_common/model_catalog.json").read_text(encoding="utf-8")
+        )
+        mapping = {
+            "qwen38-27b": "qwen3.8-27b",
+            "dots3-note-preview": "dots3-note-prev",
+            "deepseek-flash": "deepseek-flash",
+            "gpt-sol": "gpt-6.1-sol",
+            "claude-opus": "claude-opus-5-5",
+        }
+        table = {
+            key: {"id": ident, "context_window": 1, "max_tokens": 1}
+            for key, ident in mapping.items()
+        }
+        for label, mutate in (
+            (
+                "host",
+                lambda entry: entry.__setitem__(
+                    "base_url", "https://bad host/v1"
+                ),
+            ),
+            (
+                "evidence",
+                lambda entry: entry.pop("default_reasoning_evidence", None),
+            ),
+        ):
+            document = json.loads(json.dumps(base))
+            for entry in document["models"]:
+                if entry["id"] == "qwen3.8-27b":
+                    mutate(entry)
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "c.json"
+                path.write_text(json.dumps(document), encoding="utf-8")
+                with self.assertRaises(model_runtime.ConfigError):
+                    catalog.overlay_catalog(
+                        {key: dict(value) for key, value in table.items()},
+                        path,
+                        missing_is_fatal=True,
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
