@@ -239,9 +239,15 @@ def _extract_status(text: str) -> Optional[int]:
             phrase = candidate.group(2)
             if not phrase:
                 return code
+            lowered = phrase.casefold()
+            # Providers also use credential-specific prose after a bare 401/403.
+            if code in (401, 403) and any(
+                lowered == word or lowered.startswith((word + " ", word + ":", word + " -"))
+                for word in _AUTH_WORDS
+            ):
+                return code
             try:
                 standard = HTTPStatus(code).phrase.casefold()
-                lowered = phrase.casefold()
                 if (
                     lowered == standard
                     or lowered.startswith((standard + " ", standard + ":", standard + " -"))

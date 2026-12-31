@@ -145,6 +145,20 @@ class FailureClassificationTests(unittest.TestCase):
         self.assertEqual(context.kind, dsh_events.FAILURE_CONTEXT_WINDOW)
         self.assertFalse(context.retryable)
 
+    def test_bare_auth_status_with_provider_credential_message(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                failure = dsh_events.classify_turn_end(
+                    self.event(f"{status} invalid api key", code="AUTH")
+                )
+                self.assertEqual(failure.detail.get("status"), status)
+                self.assertEqual(failure.kind, dsh_events.FAILURE_AUTH)
+                self.assertFalse(failure.retryable)
+        incidental = dsh_events.classify_turn_end(
+            self.event("401 invalid citation key", code="")
+        )
+        self.assertNotIn("status", incidental.detail)
+
     def test_an_unclassified_failure_is_not_retryable_by_default(self):
         failure = dsh_events.classify_turn_end(
             self.event("something odd happened", code="")
