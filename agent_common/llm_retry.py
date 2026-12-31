@@ -345,14 +345,13 @@ _MAX_POLICY_RETRIES = 1_000_000
 
 
 def _merge_policy(
-    document: Mapping[str, Any], *, _require_schema: bool = True
+    document: Mapping[str, Any], *, _require_schema: bool = False
 ) -> Dict[str, Any]:
     """Validate a policy document and fill absent fields from the defaults.
 
-    A full document (the one ``load_policy`` and the checkers accept) must
-    carry ``schema_version`` exactly equal to the integer 1.  Internal partial
-    merges for renderers/``RetrySchedule`` pass ``_require_schema=False`` so a
-    partial override mapping without schema metadata still merges, while any
+    The bundled policy and release checker require ``schema_version`` exactly
+    equal to integer 1 and pass ``_require_schema=True``. Partial overrides
+    (including legacy user-supplied files) can omit schema metadata, while any
     present ``schema_version`` is still checked.
     """
     if _require_schema:
@@ -545,7 +544,10 @@ def load_policy(path: Optional[Any] = None) -> Dict[str, Any]:
 
     A missing or malformed file is not fatal: an adapter copied into a frozen
     root may not carry the JSON beside it, and refusing to start a run over a
-    tuning file would be worse than using the documented defaults.
+    tuning file would be worse than using the documented defaults. Explicit
+    user policy paths also accept legacy partial mappings without a schema
+    version. The bundled policy requires a version, and every specified
+    version must be supported.
 
     Example:
         ``load_policy("/nonexistent/llm_policy.json")`` returns the documented
@@ -567,7 +569,7 @@ def load_policy(path: Optional[Any] = None) -> Dict[str, Any]:
     if not isinstance(document, Mapping):
         return _copy(DEFAULT_POLICY)
     try:
-        return _merge_policy(document)
+        return _merge_policy(document, _require_schema=path is None)
     except (TypeError, ValueError, OverflowError):
         return _copy(DEFAULT_POLICY)
 

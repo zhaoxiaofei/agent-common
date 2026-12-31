@@ -3302,27 +3302,53 @@ class ModelRuntimeAndPolicyWaveTests(unittest.TestCase):
                 self.assertNotIn("SECRET", json.dumps(record))
                 self.assertIn("redacted", record["harness"])
 
-    def test_merge_policy_requires_present_schema_version(self):
+    def test_partial_merge_preserves_legacy_mapping_contract(self):
+        merged = llm_retry._merge_policy({"retry": {"max_retries": 2}})
+        self.assertEqual(merged["schema_version"], 1)
+        self.assertEqual(merged["retry"]["max_retries"], 2)
+        self.assertEqual(
+            llm_retry._merge_policy({}),
+            llm_retry._merge_policy({"schema_version": 1}, _require_schema=True),
+        )
+        for version in (None, True, "1", 2):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                llm_retry._merge_policy({"schema_version": version})
+
+    def test_full_policy_requires_present_schema_version(self):
         for document in ({}, {"retry": {"max_retries": 2}}):
             with self.subTest(document=document):
                 with self.assertRaises(ValueError):
-                    llm_retry._merge_policy(document)
+                    llm_retry._merge_policy(document, _require_schema=True)
         self.assertEqual(
             llm_retry._merge_policy(
-                {"schema_version": 1, "retry": {"max_retries": 2}}
+                {"schema_version": 1, "retry": {"max_retries": 2}},
+                _require_schema=True,
             )["retry"]["max_retries"],
             2,
         )
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "p.json"
+            path = Path(directory) / "llm_policy.json"
             path.write_text(
                 json.dumps({"retry": {"max_retries": 2}}), encoding="utf-8"
             )
-            loaded = llm_retry.load_policy(path)
+            with mock.patch.object(llm_retry, "__file__", str(path.with_suffix(".py"))):
+                loaded = llm_retry.load_policy()
         self.assertEqual(
             loaded["retry"]["max_retries"],
             llm_retry.DEFAULT_POLICY["retry"]["max_retries"],
         )
+
+    def test_explicit_legacy_policy_preserves_empty_retry_sets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "p.json"
+            policy = {"retry": {"max_retries": 2, "retryable_http_statuses": []}}
+            path.write_text(json.dumps(policy), encoding="utf-8")
+            loaded = llm_retry.load_policy(path)
+            self.assertEqual(loaded["retry"]["max_retries"], 2)
+            self.assertEqual(loaded["retry"]["retryable_http_statuses"], [])
+            policy["schema_version"] = None
+            path.write_text(json.dumps(policy), encoding="utf-8")
+            self.assertEqual(llm_retry.load_policy(path), llm_retry.DEFAULT_POLICY)
 
     def test_retry_schedule_validates_document_schema_and_sections(self):
         for document in (

@@ -198,7 +198,7 @@ def main() -> int:
             print("FAIL %s" % problem)
         return 1
     try:
-        merged_policy = _llm_retry._merge_policy(document)
+        merged_policy = _llm_retry._merge_policy(document, _require_schema=True)
     except (TypeError, ValueError, OverflowError) as exc:
         problems.append("the runtime rejects this policy: %s" % exc)
         # The derived schedule below reads the same unvalidated values; a

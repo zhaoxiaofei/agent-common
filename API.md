@@ -296,6 +296,11 @@ proxy, base_url = llm_retry.start_retry_proxy("https://api.example/v1")
 llm_retry.stop_retry_proxy(proxy)
 ```
 
+`load_policy(path)` accepts legacy partial user policy files without a schema
+version and validates every supplied value. The bundled policy and release
+checker require schema version 1. A supplied unsupported schema version
+causes the runtime to fall back to the documented defaults.
+
 `retry_policy_yaml`, `dots_compaction`, `compaction_basic_yaml` and
 `dots_dsh_overlay` generate DSH configuration text/data.
 
