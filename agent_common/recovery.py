@@ -27,6 +27,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import threading
 import urllib.parse
@@ -1348,6 +1349,40 @@ def _json_safe(value: Any, _seen: Optional[set] = None, _depth: int = 0) -> Any:
     return redact_text(_redact_url(_one_line(_safe_repr(value))))
 
 
+def _open_journal_lock(path: Path):
+    """Create/open a regular lock leaf without following directory symlinks."""
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY") or os.open not in os.supports_dir_fd:
+        raise OSError("safe journal lock open is unavailable")
+    path = Path(os.path.abspath(path))
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory_fd = os.open(path.anchor, directory_flags)
+    try:
+        for component in path.parent.parts[1:]:
+            try:
+                child_fd = os.open(component, directory_flags, dir_fd=directory_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(component, dir_fd=directory_fd)
+                except FileExistsError:
+                    pass
+                child_fd = os.open(component, directory_flags, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = child_fd
+        lock_fd = os.open(
+            path.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600, dir_fd=directory_fd,
+        )
+        try:
+            if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+                raise OSError("journal lock is not a regular file")
+            return os.fdopen(lock_fd, "a+", encoding="utf-8")
+        except BaseException:
+            os.close(lock_fd)
+            raise
+    finally:
+        os.close(directory_fd)
+
+
 class RecoveryJournal:
     """Append-only JSONL recovery journal with a documented local fallback.
 
@@ -1481,8 +1516,7 @@ class RecoveryJournal:
                 # All journal filenames in this directory share run.json.
                 lock_path = self.run_path.with_name(self.run_path.name + ".lock")
                 try:
-                    lock_path.parent.mkdir(parents=True, exist_ok=True)
-                    handle = open(lock_path, "a+", encoding="utf-8")
+                    handle = _open_journal_lock(lock_path)
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
                 except OSError:
                     if handle is not None:
@@ -1495,8 +1529,7 @@ class RecoveryJournal:
                         try:
                             # Fallback writers can also share a manifest.
                             lock_path = self.fallback_directory / "run.json.lock"
-                            lock_path.parent.mkdir(parents=True, exist_ok=True)
-                            handle = open(lock_path, "a+", encoding="utf-8")
+                            handle = _open_journal_lock(lock_path)
                             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
                         except OSError:
                             if handle is not None:
@@ -1716,10 +1749,17 @@ class RecoveryJournal:
         self._event_ids = known
         self._sequence = max(self._sequence, highest)
 
+    def _refresh_sequence(self) -> None:
+        # Consumers may override the reader with the original no-argument
+        # signature (for example, to implement no-follow journal reads).
+        # Invalidate the cache under the journal lock without bypassing it.
+        self._sequence_seeded = False
+        self._seed_sequence()
+
     def _allocate_event_id(self) -> Tuple[str, int]:
         """Allocate an event id and its sequence under one lock."""
         with self._journal_write_lock():
-            self._seed_sequence(refresh=True)
+            self._refresh_sequence()
             self._sequence += 1
             return (
                 "%s-%04d" % (self._run_token, self._sequence),
@@ -1759,7 +1799,7 @@ class RecoveryJournal:
         if not isinstance(payload, dict):  # defensive: redact_value preserves mappings
             payload = dict(record)
         with self._journal_write_lock():
-            self._seed_sequence(refresh=True)
+            self._refresh_sequence()
             if raw_event_id not in (None, ""):
                 payload["event_id"] = _safe_identity_token(
                     raw_event_id, "event"

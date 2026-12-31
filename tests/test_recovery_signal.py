@@ -623,6 +623,28 @@ class ControllerIdentityTests(unittest.TestCase):
 
 
 class JournalFilenameTests(unittest.TestCase):
+    @unittest.skipUnless(r.fcntl is not None, "requires POSIX flock")
+    def test_journal_lock_refuses_symlinked_parent_and_leaf(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outside = root / "outside"
+            outside.mkdir()
+            linked = root / "linked"
+            linked.symlink_to(outside, target_is_directory=True)
+            fallback = root / "fallback"
+            journal = r.RecoveryJournal(linked, "r", fallback_directory=fallback)
+            with journal._journal_write_lock():
+                self.assertEqual(list(outside.iterdir()), [])
+                self.assertTrue((fallback / "run.json.lock").is_file())
+
+            primary = root / "primary"
+            primary.mkdir()
+            victim = outside / "victim"
+            (primary / "run.json.lock").symlink_to(victim)
+            journal = r.RecoveryJournal(primary, "r", fallback_directory=fallback)
+            with journal._journal_write_lock():
+                self.assertFalse(victim.exists())
+
     def test_reserved_manifest_and_lock_names_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             for filename in ("run.json", "run.superseded.json",
@@ -722,6 +744,28 @@ class JournalTailTests(unittest.TestCase):
 
 
 class JournalReopenTests(unittest.TestCase):
+    def test_legacy_seed_override_refreshes_before_allocating(self):
+        class LegacyJournal(r.RecoveryJournal):
+            def _seed_sequence(self):
+                super()._seed_sequence()
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal = LegacyJournal(directory, "r")
+            self.assertTrue(journal.start())
+            controller = r.RecoveryController(
+                run_id="r", journal=journal, logger=lambda line: None
+            )
+            first = controller.emit(
+                r.Diagnostic(2, "BAD", "op", "first"), recovery_action="continue"
+            )
+            other = r.RecoveryJournal(directory, "r")
+            self.assertTrue(other.append({"outcome": "recorded"}))
+            last = controller.emit(
+                r.Diagnostic(2, "BAD", "op", "last"), recovery_action="continue"
+            )
+            self.assertEqual((first.sequence, last.sequence), (1, 3))
+            self.assertEqual([item["sequence"] for item in journal.records()], [1, 2, 3])
+
     def test_finalize_restores_start_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
             first = r.RecoveryJournal(directory, "r")
