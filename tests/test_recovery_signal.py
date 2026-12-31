@@ -534,6 +534,253 @@ class _RepairRecoveryFixes20261228Tests(unittest.TestCase):
             len({item.get("event_id") for item in records}), 2
         )
 
+class JournalSupersessionTests(unittest.TestCase):
+    def test_completed_manifest_keeps_finish_and_detail(self):
+        import datetime
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = r.RecoveryJournal(root, "first", clock=lambda: datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc))
+            first.start()
+            original = first.finalize("completed (validated)")
+            second = r.RecoveryJournal(root, "second", clock=lambda: datetime.datetime(2020, 1, 2, tzinfo=datetime.timezone.utc))
+            second.start()
+            archived = json.loads((root / "run.superseded.json").read_text())
+            self.assertEqual(archived["finished_at"], original["finished_at"])
+            self.assertIn(original["status_detail"], archived["status_detail"])
+
+
+class JournalRunScopeTests(unittest.TestCase):
+    def test_finalize_uses_only_its_run_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = r.RecoveryJournal(directory, "first")
+            first.start()
+            first.append({"run_id": "first", "outcome": "degraded"})
+            self.assertEqual(first.finalize("completed")["status"], "partial")
+            second = r.RecoveryJournal(directory, "second")
+            second.start()
+            self.assertEqual(second.finalize("completed")["status"], "completed")
+            self.assertEqual(len(second.records()), 1)
+            second.append({"outcome": "degraded"})
+            self.assertEqual(second.finalize("completed")["status"], "partial")
+
+
+class ControllerIdentityTests(unittest.TestCase):
+    def test_journal_lock_is_released_before_logging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = r.RecoveryJournal(directory, "same")
+            depths = []
+            controller = r.RecoveryController(
+                run_id="same", journal=journal,
+                logger=lambda line: depths.append(journal._file_lock_depth),
+            )
+            controller.emit(r.Diagnostic(2, "BAD", "op", "failure"),
+                            recovery_action="retry")
+            self.assertEqual(depths, [0])
+
+    def test_concurrent_emit_returns_persisted_ids(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            first = r.RecoveryJournal(directory, "same")
+            second = r.RecoveryJournal(directory, "same")
+            controllers = [
+                r.RecoveryController(run_id="same", journal=j, logger=lambda line: None)
+                for j in (first, second)
+            ]
+            allocated = Event()
+            second_done = Event()
+            original = first._allocate_event_id
+
+            def pause_after_allocation():
+                result = original()
+                allocated.set()
+                second_done.wait(0.5)
+                return result
+
+            def emit(controller):
+                return controller.emit(r.Diagnostic(2, "BAD", "op", "failure"),
+                                       recovery_action="retry")
+
+            def emit_second():
+                try:
+                    return emit(controllers[1])
+                finally:
+                    second_done.set()
+
+            with patch.object(first, "_allocate_event_id", side_effect=pause_after_allocation):
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    one = executor.submit(emit, controllers[0])
+                    self.assertTrue(allocated.wait(5))
+                    two = executor.submit(emit_second)
+                    returned = [one.result(5), two.result(5)]
+            self.assertEqual(
+                sorted((item.event_id, item.sequence) for item in returned),
+                sorted((item["event_id"], item["sequence"]) for item in first.records()),
+            )
+
+
+class JournalFilenameTests(unittest.TestCase):
+    def test_reserved_manifest_and_lock_names_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for filename in ("run.json", "run.superseded.json",
+                             "run.superseded-2.json", "recovery.jsonl.lock"):
+                with self.subTest(filename=filename):
+                    with self.assertRaises(r.RecoveryPolicyError):
+                        r.RecoveryJournal(directory, "r", filename=filename)
+
+
+class FallbackReportHistoryTests(unittest.TestCase):
+    def test_aliased_report_paths_lock_once(self):
+        import contextlib
+        import os
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            primary = Path(directory) / "RECOVERY.md"
+            report = r.MarkdownReport(primary, fallback_path=os.path.relpath(primary))
+            locks = []
+
+            @contextlib.contextmanager
+            def record_lock(path):
+                locks.append(Path(path).resolve())
+                yield
+
+            with patch.object(r, "_report_write_lock", side_effect=record_lock):
+                report.upsert_section("first", "body")
+            self.assertEqual(locks, [primary.resolve()])
+
+    def test_fallback_updates_survive_stale_primary(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            primary = Path(directory) / "RECOVERY.md"
+            fallback = Path(directory) / "fallback.md"
+            report = r.MarkdownReport(primary, fallback_path=fallback)
+            report.upsert_section("first", "first body")
+            original = r._atomic_write_text
+
+            def fail_primary(path, text):
+                if path == primary:
+                    raise OSError("primary is read-only")
+                return original(path, text)
+
+            with patch.object(r, "_atomic_write_text", side_effect=fail_primary):
+                report.upsert_section("second", "second body")
+                report.upsert_section("third", "third body")
+            for body in ("first body", "second body", "third body"):
+                self.assertIn(body, fallback.read_text())
+            report.upsert_section("fourth", "fourth body")
+            for body in ("first body", "second body", "third body", "fourth body"):
+                self.assertIn(body, primary.read_text())
+
+
+class RecoveredOmissionTests(unittest.TestCase):
+    def test_recovered_with_omission_is_degraded_and_reviewable(self):
+        from types import SimpleNamespace
+
+        record = degraded(outcome="recovered", human_review=False)
+        self.assertTrue(record.needs_review)
+        self.assertEqual(record.outcome, "degraded")
+        self.assertTrue(record.human_review)
+        legacy = SimpleNamespace(outcome="recovered", omissions=["missing"],
+                                 recovery_action="continue", human_review=False)
+        self.assertIn("recovered result with omissions", r.audit_gaps(legacy))
+        with tempfile.TemporaryDirectory() as directory:
+            journal = r.RecoveryJournal(directory, "run")
+            journal.start()
+            journal.append({"outcome": "recovered", "omissions": ["missing"]})
+            self.assertEqual(journal.finalize("completed")["status"], "partial")
+
+
+class ControllerSequenceTextTests(unittest.TestCase):
+    def test_single_string_fields_are_single_entries(self):
+        controller = r.RecoveryController(run_id="r", logger=lambda line: None)
+        record = controller.emit(r.Diagnostic(2, "BAD", "op", "failure"),
+                                 recovery_action="continue", omissions="missing",
+                                 substitutions="alternate", affected_outputs="file")
+        self.assertEqual(record.omissions, ["missing"])
+        self.assertEqual(record.substitutions, ["alternate"])
+        self.assertEqual(record.affected_outputs, ["file"])
+
+
+class JournalTailTests(unittest.TestCase):
+    def test_append_after_partial_or_complete_tail(self):
+        for tail, valid in ((b'{"outcome":"degraded"', False),
+                            (b'{"event_id":"old","outcome":"recorded"}', True)):
+            with self.subTest(tail=tail), tempfile.TemporaryDirectory() as directory:
+                journal = r.RecoveryJournal(directory, "r")
+                journal.start()
+                journal.events_path.write_bytes(tail)
+                self.assertTrue(journal.append({"outcome": "degraded"}))
+                self.assertEqual(len(journal.records()), 2 if valid else 1)
+                self.assertEqual(journal.finalize("completed")["status"], "partial")
+                codes = [alert["code"] for alert in journal.audit_errors]
+                self.assertEqual("JOURNAL_TRUNCATED_TAIL" in codes, not valid)
+
+
+class JournalReopenTests(unittest.TestCase):
+    def test_finalize_restores_start_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = r.RecoveryJournal(directory, "r")
+            first.start({"command": "first", "extra": "original"})
+            reopened = r.RecoveryJournal(directory, "r")
+            reopened.metadata = {"extra": "updated"}
+            manifest = reopened.finalize("completed")
+            self.assertEqual(manifest["metadata"], {"command": "first", "extra": "updated"})
+            self.assertEqual(manifest["started_at"], first._started_at)
+
+
+class JournalManifestOwnershipTests(unittest.TestCase):
+    def test_stale_finalize_does_not_overwrite_active_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = r.RecoveryJournal(directory, "first")
+            first.start()
+            second = r.RecoveryJournal(directory, "second")
+            second.start()
+            first.finalize("completed")
+            current = json.loads(second.run_path.read_text())
+            self.assertEqual(current["run_id"], "second")
+            self.assertEqual(current["status"], "in_progress")
+            self.assertIn("JOURNAL_STALE_FINALIZE", [x["code"] for x in first.audit_errors])
+
+
+class DiagnosticCodeNewlineTests(unittest.TestCase):
+    def test_trailing_newline_is_not_a_diagnostic_code(self):
+        with self.assertRaises(r.RecoveryPolicyError):
+            r.diagnostic_code("ABC\n")
+        self.assertEqual(r.diagnostic_code("ABC_123"), "ABC_123")
+
+
+class OversizedTierTests(unittest.TestCase):
+    def test_oversized_decimal_is_a_fail_tier_error(self):
+        with self.assertRaises(r.FailTierError):
+            r.parse_fail_tier("9" * 5000)
+
+
+class FailTierRedactionTests(unittest.TestCase):
+    def test_invalid_tier_does_not_expose_credentials(self):
+        with self.assertRaises(r.FailTierError) as error:
+            r.parse_fail_tier("api_key=FAKE_SECRET")
+        self.assertNotIn("FAKE_SECRET", str(error.exception))
+        self.assertIn("unknown severity tier", str(error.exception))
+
+
+class MalformedRecordReportTests(unittest.TestCase):
+    def test_raw_review_requiring_record_cannot_become_clean_report(self):
+        for raw in ({"outcome": "degraded"}, {"outcome": "recorded", "human_review": True}):
+            with self.subTest(raw=raw):
+                report = r.render_run_markdown("run", status="completed", records=[raw])
+                self.assertIn("Status: **partial**", report)
+                self.assertIn("1 malformed recovery event", report)
+                self.assertIn("human review", report)
+                self.assertNotIn("No recovery events were recorded", report)
+        report = r.render_run_markdown("run", status="completed", records=[{"outcome": "unknown"}, degraded()])
+        self.assertIn("1 malformed recovery event", report)
+        self.assertIn("PARTIAL_RESULT", report)
+
 
 if __name__ == "__main__":
     unittest.main()

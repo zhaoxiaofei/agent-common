@@ -158,9 +158,12 @@ def _connection_tokens(values: Iterable[Any]) -> set:
 
 
 def _request_is_chunked(headers: Mapping[str, str]) -> bool:
-    """Whether the client used unsupported chunked framing."""
-    transfer = str(headers.get("Transfer-Encoding") or "").lower()
-    return "chunked" in transfer
+    """Whether the client declared unsupported transfer framing.
+
+    The proxies do not decode request transfer codings. Reject every
+    Transfer-Encoding occurrence, including mixed framing and empty values.
+    """
+    return any(name.lower() == "transfer-encoding" for name, _ in headers.items())
 
 
 def _declared_content_length(headers: Mapping[str, str]) -> Optional[int]:
@@ -169,13 +172,17 @@ def _declared_content_length(headers: Mapping[str, str]) -> Optional[int]:
     Raises ``ValueError`` for an unparsable or negative value; treating it as
     zero silently forwarded a corrupted request body.
     """
-    raw = headers.get("Content-Length")
-    if raw in (None, ""):
+    values = [value for name, value in headers.items()
+              if name.lower() == "content-length"]
+    if not values:
         return None
     try:
-        return _parse_content_length_value(raw)
+        lengths = {_parse_content_length_value(value) for value in values}
     except (TypeError, ValueError):
         raise ValueError("invalid Content-Length header") from None
+    if len(lengths) != 1:
+        raise ValueError("conflicting Content-Length headers")
+    return lengths.pop()
 
 
 def _read_request_body(
@@ -225,14 +232,16 @@ def _forwardable_request_headers(
         )
     )
     forwarded: Dict[str, str] = {}
+    spellings: Dict[str, str] = {}
     for name, value in headers.items():
-        if name.lower() in skip:
+        normalized = name.lower()
+        if normalized in skip:
             continue
-        # ``headers.items()`` yields a repeated header once per value, but a
-        # dict comprehension kept only the last one (two Cookies became one).
-        # RFC 7230 allows joining most fields with ", "; Cookie uses "; ".
+        # Header names are case-insensitive. Keep the first spelling so
+        # urllib's later canonicalization cannot overwrite an earlier value.
+        name = spellings.setdefault(normalized, name)
         if name in forwarded:
-            separator = "; " if name.lower() == "cookie" else ", "
+            separator = "; " if normalized == "cookie" else ", "
             forwarded[name] = forwarded[name] + separator + str(value)
         else:
             forwarded[name] = str(value)
@@ -262,8 +271,8 @@ def _relay_response_body(
     write: Callable[[bytes], None],
     *,
     limit: int = MAX_RESPONSE_BODY_BYTES,
-) -> None:
-    """Stream an upstream body to ``write`` until EOF, swallowing a broken pipe."""
+) -> bool:
+    """Stream upstream bytes; return whether EOF was reached without error."""
     read_chunk = getattr(response, "read1", response.read)
     total = 0
     try:
@@ -280,7 +289,8 @@ def _relay_response_body(
     except (OSError, ValueError, http.client.HTTPException):
         # The response headers are already on the wire; close the truncated
         # stream instead of letting the handler thread die.
-        return
+        return False
+    return True
 
 
 #: Fallback used when ``llm_policy.json`` is absent or malformed.  Keep this in
@@ -835,7 +845,7 @@ class _RetryProxyHandler(http.server.BaseHTTPRequestHandler):
             # Reading only Content-Length silently forwarded a chunked POST without its
             # body. Reject the unsupported framing instead of corrupting a valid request.
             self._send_error(
-                400, "chunked request bodies are not supported by the retry proxy"
+                400, "Transfer-Encoding (including chunked request bodies) is not supported by the retry proxy"
             )
             return
         try:
@@ -1156,6 +1166,13 @@ class RetryProxy:
         timeout: float = 600.0,
     ):
         raw_base = str(upstream_base)
+        # urlsplit silently discards ASCII tabs and newlines; inspect the
+        # original authority before parsing can change its destination.
+        raw_authority = re.split(r"[/\?#]", raw_base.partition("://")[2], maxsplit=1)[0]
+        raw_host = raw_authority.rsplit("@", 1)[-1]
+        host_problem = _redaction._host_validation_problem(raw_host)
+        if host_problem:
+            raise ValueError("upstream_base has an invalid host: %s" % host_problem)
         parsed = urllib.parse.urlsplit(raw_base)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             # Do not echo the raw URL: the bad-scheme path runs before the
@@ -1163,6 +1180,9 @@ class RetryProxy:
             # the password into the exception text and any traceback that
             # records it.
             raise ValueError("upstream_base must be an http(s) URL with a host")
+        host_problem = _redaction._host_validation_problem(parsed.hostname)
+        if host_problem:
+            raise ValueError("upstream_base has an invalid host: %s" % host_problem)
         if parsed.username is not None or parsed.password is not None:
             # The proxy never authenticates the upstream hop with URL userinfo;
             # accepting it and dropping it silently lost a caller's credential.
@@ -1267,6 +1287,8 @@ class RetryProxy:
         # not be concatenated into a nonsense upstream path; reject it so the
         # handler can answer 400.  A slash-less origin-form path is not another
         # origin: normalise it to ``/...`` instead of refusing a legal client.
+        if "#" in requested:
+            raise ValueError("request target must not carry a URL fragment")
         parsed_request = urllib.parse.urlsplit(requested)
         if parsed_request.scheme or parsed_request.netloc or requested.startswith("//"):
             raise ValueError("absolute-form request targets are not supported")

@@ -46,6 +46,7 @@ from .llm_retry import (
     ResponseBodyTooLargeError,
     _PROXY_REGISTRY as _SHARED_PROXY_REGISTRY,
     _append_merged_query as _append_query,
+    _declared_content_length,
     _forwardable_request_headers,
     _forwardable_response_headers,
     _parse_content_length_value,
@@ -191,6 +192,8 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
     def _target(self) -> str:
         base = str(self.server.target_base).rstrip("/")  # type: ignore[attr-defined]
         path = self.path or "/"
+        if "#" in path:
+            raise ValueError("request target must not carry a URL fragment")
         try:
             parsed_path = urllib.parse.urlsplit(path)
         except ValueError as exc:
@@ -334,6 +337,12 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
                 ),
                 None,
             )
+            if declared_length is not None and any(
+                name.lower() == "transfer-encoding"
+                for name, _ in response_header_items
+            ):
+                self._send_error(502, "upstream response has conflicting framing headers")
+                return
             declared_bytes = None
             if declared_length is not None:
                 try:
@@ -359,28 +368,33 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
                 and "chunked" in str(value).lower()
                 for name, value in response_header_items
             )
-            if declared_length is None and chunked_response:
-                # A chunked upstream (normal OpenAI SSE framing) is streamed
-                # as close-delimited HTTP/1.0: headers go out immediately and
-                # each decoded chunk is relayed and flushed under the same
-                # total-byte bound.  Buffering it until EOF defeated streaming.
+            if declared_length is None and chunked_response and self.request_version >= "HTTP/1.1":
+                # Keep streaming, but transmit a downstream chunk terminator
+                # only after the upstream framing completes successfully.
                 self.close_connection = True
+                self.protocol_version = "HTTP/1.1"
                 self.send_response(status)
                 for key, value in _forwardable_response_headers(
                     response_header_items
                 ):
                     self.send_header(key, value)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
                 self.end_headers()
+
+                def write_chunk(chunk: bytes) -> None:
+                    self.wfile.write(("%x\r\n" % len(chunk)).encode("ascii"))
+                    self.wfile.write(chunk + b"\r\n")
+                    self.wfile.flush()
+
                 try:
-                    _relay_response_body(
-                        response,
-                        lambda chunk: (
-                            self.wfile.write(chunk),
-                            self.wfile.flush(),
-                        ),
-                        limit=MAX_RESPONSE_BODY_BYTES,
+                    complete = _relay_response_body(
+                        response, write_chunk, limit=MAX_RESPONSE_BODY_BYTES
                     )
-                except ResponseBodyTooLargeError:
+                    if complete:
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                except (ResponseBodyTooLargeError, OSError):
                     return
                 return
             if declared_length is None:
@@ -437,6 +451,14 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
                 response.close()
 
     def do_GET(self) -> None:
+        if self._chunked():
+            self._send_error(400, "Transfer-Encoding is not supported by the custom endpoint proxy")
+            return
+        try:
+            _declared_content_length(self.headers)
+        except ValueError as exc:
+            self._send_error(400, str(exc))
+            return
         self._forward("GET")
 
     def _chunked(self) -> bool:
@@ -450,8 +472,8 @@ class _PrepProxyHandler(http.server.BaseHTTPRequestHandler):
             raw = json.dumps(
                 {
                     "error": {
-                        "message": "chunked request bodies are not supported by "
-                        "the custom endpoint proxy"
+                        "message": "Transfer-Encoding (including chunked request bodies) "
+                        "is not supported by the custom endpoint proxy"
                     }
                 }
             ).encode()

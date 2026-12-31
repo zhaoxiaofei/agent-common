@@ -8,6 +8,7 @@ cannot quietly accept a different terminal state than the other.
 from __future__ import annotations
 
 import json
+from http import HTTPStatus
 import re as _re
 import sys as _sys
 from typing import Any, Mapping, Optional
@@ -91,31 +92,17 @@ def turn_end_failed(event: Any) -> Optional[bool]:
     if not is_turn_end(event):
         return None
     assert isinstance(event, Mapping)
-    status = str(event.get("status") or "").lower()
     reason = event.get("reason")
-    reason_kind = ""
+    markers = [event[key] for key in ("status", "kind") if key in event]
     if isinstance(reason, Mapping):
-        reason_kind = str(reason.get("kind") or "").lower()
-    kind = str(event.get("kind") or reason_kind).lower()
-    # Any explicit non-success marker is a failure, even when the other field
-    # says ok: a cancelled turn that also carries a stale ``status: ok`` is not
-    # a completed turn.  Success therefore needs positive evidence in every
-    # field that is present, and a turn-end with no status/kind at all is not
-    # treated as success either (SUCCESS_STATUSES is an allowlist).
-    if kind and kind not in SUCCESS_STATUSES:
+        markers.extend(reason[key] for key in ("status", "kind") if key in reason)
+    if event.get("error") or turn_end_error(reason):
         return True
-    # ``kind`` above is ``event.kind or reason.kind``; a stale successful
-    # top-level kind must not hide a failing reason.  Check the reason's own
-    # kind and its error payload independently.
-    if reason_kind and reason_kind not in SUCCESS_STATUSES:
-        return True
-    if isinstance(reason, Mapping) and turn_end_error(reason):
-        return True
-    if status and status not in SUCCESS_STATUSES:
-        return True
-    if not status and not kind:
-        return True
-    return False
+    # Every present status/kind must affirm success, including explicitly
+    # false or empty fields. Falsy absent reasons carry no failure evidence.
+    return not markers or any(
+        str(marker).lower() not in SUCCESS_STATUSES for marker in markers
+    )
 
 
 def line_turn_end_failed(line: Any) -> Optional[bool]:
@@ -196,13 +183,14 @@ _URL_IN_TEXT = _re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s\"'<>]+")
 #: a bare canonical code.  A bare ``[45]\d\d`` matched ordinary numbers --
 #: ``max_tokens=512`` became "status 512" and was persisted in the record.
 _STATUS_WITH_CONTEXT = _re.compile(
-    r"(?i)\b(?:http(?:\s*error)?[\s/]*|status(?:\s+code)?[\s:=]*)([45]\d\d)\b"
+    r"(?i)\b(?:http(?:/\d+(?:\.\d+)?\s+|(?:\s*error)?[\s/]*)"
+    r"|status(?:\s+code)?[\s:=]*)([45]\d\d)\b"
 )
-_STATUS_BARE = _re.compile(r"\b([45]\d\d)\b")
+_STATUS_BARE = _re.compile(r"([45]\d\d)(?:\s+(.+))?")
 #: Codes that are unambiguously an HTTP status when they appear bare.
 _CANONICAL_STATUS_CODES = frozenset(
     {400, 401, 402, 403, 404, 405, 408, 409, 410, 413, 415, 422, 429,
-     500, 501, 502, 503, 504, 505, 529}
+     425, 500, 501, 502, 503, 504, 505, 529}
 )
 _RATE_LIMIT_WORDS = ("rate limit", "rate_limit", "too many requests", "quota",
                      "resource_exhausted", "resource exhausted")
@@ -244,10 +232,25 @@ def _extract_status(text: str) -> Optional[int]:
     match = _STATUS_WITH_CONTEXT.search(text)
     if match:
         return int(match.group(1))
-    for candidate in _STATUS_BARE.finditer(text):
+    candidate = _STATUS_BARE.fullmatch(text.strip())
+    if candidate:
         code = int(candidate.group(1))
         if code in _CANONICAL_STATUS_CODES:
-            return code
+            phrase = candidate.group(2)
+            if not phrase:
+                return code
+            try:
+                standard = HTTPStatus(code).phrase.casefold()
+                lowered = phrase.casefold()
+                if (
+                    lowered == standard
+                    or lowered.startswith((standard + " ", standard + ":", standard + " -"))
+                    or lowered == "upstream error"
+                    or lowered.startswith("upstream error:")
+                ):
+                    return code
+            except ValueError:
+                pass
     return None
 
 
@@ -265,9 +268,9 @@ class AgentFailure:
         with ``reason.code == "TRANSPORT"``; ``.retryable`` is then ``True``.
 
     Counterexample:
-        ``retryable`` is not "the caller may retry"; it is "this class of failure
-        is retried by policy".  An ``auth`` failure is never retryable however
-        many times it is attempted.
+        ``retryable`` follows the canonical HTTP retry policy when a status
+        is known, and the failure-class policy otherwise. An HTTP 401
+        authentication failure is never retryable.
     """
 
     __slots__ = ("kind", "code", "message", "retryable", "detail")
@@ -332,6 +335,8 @@ _STATUS_CLASSES = {
     403: FAILURE_AUTH,
     429: FAILURE_RATE_LIMIT,
     408: FAILURE_TIMEOUT,
+    409: FAILURE_TRANSPORT,
+    425: FAILURE_TRANSPORT,
     529: FAILURE_CAPACITY,
 }
 
@@ -405,6 +410,12 @@ def classify_turn_end(event: Any) -> Optional[AgentFailure]:
         # ``turn_end_failed`` already treated a failing top-level primitive
         # reason as a failure; keep its text for classification and persistence.
         text = turn_end_error(reason)
+    error = event.get("error")
+    if isinstance(error, Mapping):
+        code = code or str(error.get("code") or "").strip()
+        text = text or str(error.get("message") or "")
+    elif error:
+        text = text or str(error)
     text = text or str(event.get("message") or "")
     status = _extract_status(text) or _extract_status(code)
     kind = _classify_text(" ".join([code, text]), status)
@@ -432,9 +443,25 @@ def classify_turn_end(event: Any) -> Optional[AgentFailure]:
         kind,
         safe_code,
         safe_text or "the turn ended with an error and no message",
-        kind in RETRYABLE_FAILURES,
+        _status_is_retryable(status) if status is not None else kind in RETRYABLE_FAILURES,
         detail,
     )
+
+
+def _status_is_retryable(status: int) -> bool:
+    if __package__:
+        from .llm_retry import RetrySchedule
+    else:
+        import importlib.util
+        from pathlib import Path
+
+        spec = importlib.util.spec_from_file_location(
+            "_agent_common_llm_retry", Path(__file__).with_name("llm_retry.py")
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        RetrySchedule = module.RetrySchedule
+    return RetrySchedule().status_is_retryable(status)
 
 
 def _redact_message(text: str) -> str:

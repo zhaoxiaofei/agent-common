@@ -35,6 +35,19 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
+def _host_validation_problem(host: str) -> str:
+    """Why a host is not usable as a DNS/IPv6 name, or an empty string."""
+    text = str(host or "")
+    if any(
+        character.isspace()
+        or ord(character) < 0x20
+        or ord(character) == 0x7F
+        for character in text
+    ):
+        return "host contains whitespace or control characters"
+    return ""
+
+
 VOCABULARY_PATH = Path(__file__).with_name("credential_names.json")
 
 #: The fail-closed vocabulary used when the JSON file cannot be read.  It holds
@@ -523,6 +536,11 @@ def _replace_assignments(
             pieces.append(rendered[position:])
             break
         key = match.group("quoted") or match.group("key")
+        if match.group("quote") == '"':
+            try:
+                key = json.loads('"' + key + '"')
+            except ValueError:
+                pass
         is_auth = bool(auth_pred(key))
         host_port_match = None
         if (
@@ -1098,6 +1116,18 @@ def _scrub_authority(
     return text, secrets
 
 
+def _decoded_query_assignment(text: str, key_pred, auth_pred) -> List[str]:
+    # This is one already-isolated query parameter, so a decoded semicolon,
+    # ampersand or equals sign in the value is data, not another parameter.
+    key, separator, value = text.partition("=")
+    if separator and (key_pred(key) or auth_pred(key)):
+        return [value] if value else []
+    _cleaned, found = _replace_assignments(
+        text, key_pred, auth_pred, replacement="", collect=True
+    )
+    return found
+
+
 def _sanitize_query_component(
     component: str,
     key_predicate=None,
@@ -1120,6 +1150,10 @@ def _sanitize_query_component(
         if len(pairs) == 1 and not pairs[0][1]:
             key = pairs[0][0]
             decoded_key = _decode_repeated(key)
+            if decoded_key is not None:
+                found = _decoded_query_assignment(decoded_key, key_pred, auth_pred)
+                if found:
+                    return True, "", found
             if (
                 decoded_key is None
                 or key_pred(key)
@@ -1163,6 +1197,13 @@ def _sanitize_query_component(
         for key, value in pairs:
             decoded_key = _decode_repeated(key)
             decoded_value = _decode_repeated(value)
+            if not value and decoded_key is not None:
+                found = _decoded_query_assignment(decoded_key, key_pred, auth_pred)
+                if found:
+                    changed = True
+                    piece_changed = True
+                    secrets.extend(item for item in found if item)
+                    continue
             if (
                 decoded_key is None
                 or decoded_value is None

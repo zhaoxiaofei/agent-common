@@ -309,9 +309,12 @@ def _error_text(value: object) -> str:
     if value is None or value is False:
         return ""
     if isinstance(value, dict):
-        message = value.get("message") or value.get("code") or value.get("detail")
-        if message:
-            return str(message).strip()
+        for field in ("message", "code", "detail"):
+            message = value.get(field)
+            if message:
+                text = str(message).strip()
+                if text:
+                    return text
         return "error payload" if value else ""
     if isinstance(value, str):
         return value.strip()

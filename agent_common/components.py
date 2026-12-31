@@ -325,6 +325,18 @@ def write_manifest(
     for index, part in enumerate(resolved_parts):
         if part not in ("agent-common", "agent_common"):
             continue
+        candidate = Path(*resolved_parts[:index + 1])
+        # A same-named run/control directory is not an asset. Recognize a
+        # subdirectory of a checkout or the package markers in a frozen copy.
+        # A standalone agent-common checkout is itself a copy root.
+        package = candidate / "agent_common" if part == "agent-common" else candidate
+        if not (
+            (candidate.parent / ".git").exists()
+            or ((package / "__init__.py").is_file()
+                and (package / "VERSION").is_file()
+                and not (candidate / ".git").is_dir())
+        ):
+            continue
         tail = resolved_parts[index + 1 :]
         if not tail:
             asset_component = part
@@ -464,7 +476,22 @@ def manifest_problems(root: Path, document: Optional[Mapping[str, Any]] = None) 
         if not isinstance(row, dict) or "path" not in row or "commit" not in row:
             problems.append("a manifest row is not {path, commit, dirty}: %r" % (row,))
             continue
-        path_text = str(row["path"])
+        path_text = row["path"]
+        if (
+            not isinstance(path_text, str) or not path_text
+            or Path(path_text).is_absolute() or ".." in Path(path_text).parts
+            or "\x00" in path_text
+            or str(Path(path_text)) != path_text
+        ):
+            problems.append("a manifest row has an invalid repository path")
+            continue
+        commit = row["commit"]
+        if commit is not None and (
+            not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)
+        ):
+            problems.append("the manifest has an invalid commit at %s" % path_text)
+        if path_text == "." and commit is None:
+            problems.append("the manifest's root repository has no commit")
         recorded_dirty = row.get("dirty")
         if not isinstance(recorded_dirty, bool):
             # Validate the flag type for every row (including frozen-copy and
@@ -485,6 +512,8 @@ def manifest_problems(root: Path, document: Optional[Mapping[str, Any]] = None) 
             )
             continue
         by_path[path_text] = row
+    if "." not in by_path:
+        problems.append("the manifest does not list the root repository at '.'")
     try:
         has_git = is_git_work_tree(root)
     except Exception as exc:  # noqa: BLE001 - a broken git is a reported problem

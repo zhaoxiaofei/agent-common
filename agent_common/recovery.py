@@ -322,7 +322,10 @@ def _records_need_review(records: Iterable[Any]) -> bool:
             if item.get("human_review"):
                 return True
             outcome = item.get("outcome")
-            if outcome is not None and review_required(outcome):
+            if outcome is not None and (
+                review_required(outcome)
+                or (str(outcome).strip().lower() == "recovered" and item.get("omissions"))
+            ):
                 return True
             continue
         needs = getattr(item, "needs_review", None)
@@ -375,6 +378,8 @@ def audit_gaps(record: Any) -> List[str]:
     """
     outcome = str(getattr(record, "outcome", "") or "").strip().lower()
     gaps: List[str] = []
+    if outcome == "recovered" and getattr(record, "omissions", ()):
+        gaps.append("recovered result with omissions")
     if outcome in {"degraded", "exhausted", "failed", "terminated"}:
         if not list(getattr(record, "omissions", ()) or ()):
             gaps.append("%s result without omissions" % outcome)
@@ -497,7 +502,10 @@ def tier_rank(value: Any) -> int:
         # the documented FailTierError.  ``isdecimal`` is exactly the set
         # ``int`` accepts as a radix-10 spelling.
         if text.isdecimal():
-            number = int(text)
+            try:
+                number = int(text)
+            except ValueError:
+                raise FailTierError("tier rank must be 0..4") from None
             if number in TIER_NAMES:
                 return number
             raise FailTierError("tier rank must be 0..4, got %r" % (value,))
@@ -508,7 +516,7 @@ def tier_rank(value: Any) -> int:
             return TIER_RANKS[name]
     raise FailTierError(
         "unknown severity tier %r; use one of %s or a rank from 0 to 4"
-        % (value, ", ".join(TIER_NAMES[rank] for rank in sorted(TIER_NAMES)))
+        % (redact_text(_safe_str(value)), ", ".join(TIER_NAMES[rank] for rank in sorted(TIER_NAMES)))
     )
 
 
@@ -567,7 +575,7 @@ def diagnostic_code(code: Any) -> str:
     must be upper-case words joined by single underscores so it is stable in
     records and greppable in logs.
     """
-    if not isinstance(code, str) or not _CODE_RE.match(code):
+    if not isinstance(code, str) or not _CODE_RE.fullmatch(code):
         raise RecoveryPolicyError(
             "diagnostic code must look like UPPER_WORDS, got %r" % (code,)
         )
@@ -1037,6 +1045,9 @@ class RecoveryRecord:
                 setattr(self, name, [_one_line(value)] if value else [])
             else:
                 setattr(self, name, [_one_line(item) for item in (value or ())])
+        if self.outcome == "recovered" and self.omissions:
+            self.outcome = "degraded"
+            self.human_review = True
         # ``operation`` reaches to_dict(), to_markdown() and the threshold-stop
         # message, so it is redacted like every other free-text field.  The old
         # ``_one_line``-only treatment persisted ``POST https://u:pw@...``
@@ -1370,6 +1381,12 @@ class RecoveryJournal:
         self._safe_run_id = redact_text(_one_line(self.run_id)) or "run"
         self._run_token = _safe_identity_token(self.run_id, "run")
         self.filename = _single_path_component(filename, "filename")
+        if (
+            self.filename == "run.json"
+            or re.fullmatch(r"run\.superseded(?:-\d+)?\.json", self.filename)
+            or self.filename.endswith(".lock")
+        ):
+            raise RecoveryPolicyError("filename collides with reserved journal files")
         self.fallback_directory = (
             Path(fallback_directory) if fallback_directory is not None else None
         )
@@ -1387,6 +1404,51 @@ class RecoveryJournal:
         self.audit_errors: List[Dict[str, Any]] = []
         self.pending: List[Dict[str, Any]] = []
         self._warned = False
+
+    def _owns_record(self, record: Mapping[str, Any]) -> bool:
+        token = record.get("run_identity")
+        if token:
+            return token == self._run_token
+        run_id = record.get("run_id")
+        if run_id == self._safe_run_id == self._run_token:
+            return True
+        # Older redacted or unattributed events can still carry a stable
+        # generated event identity. Never infer ownership from a masked id.
+        return run_id in (None, "", self._safe_run_id) and bool(re.fullmatch(
+            re.escape(self._run_token) + r"-\d+",
+            str(record.get("event_id") or ""),
+        ))
+
+    def _owns_manifest(self, manifest: Mapping[str, Any]) -> bool:
+        token = manifest.get("run_identity")
+        if token:
+            return token == self._run_token
+        if manifest.get("run_id") != self._safe_run_id:
+            return False
+        return self._safe_run_id == self._run_token or bool(
+            self._started_at and manifest.get("started_at") == self._started_at
+        )
+
+    @staticmethod
+    def _manifest_identity(manifest: Mapping[str, Any]) -> List[Any]:
+        return [
+            manifest.get("run_identity") or manifest.get("run_id"),
+            manifest.get("started_at"),
+        ]
+
+    def _can_restore_primary(self, current: Mapping[str, Any]) -> bool:
+        if self.fallback_directory is None:
+            return False
+        try:
+            fallback = json.loads(self._fallback_manifest_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return False
+        return (
+            isinstance(fallback, Mapping)
+            and self._owns_manifest(fallback)
+            and fallback.get("status") == "start_failed"
+            and fallback.get("primary_predecessor") == self._manifest_identity(current)
+        )
 
     def _fallback_events_path(self) -> Path:
         """The per-run fallback journal, scoped so runs cannot mix records."""
@@ -1416,9 +1478,8 @@ class RecoveryJournal:
                 return
             handle = None
             if fcntl is not None:
-                lock_path = self.events_path.with_name(
-                    self.events_path.name + ".lock"
-                )
+                # All journal filenames in this directory share run.json.
+                lock_path = self.run_path.with_name(self.run_path.name + ".lock")
                 try:
                     lock_path.parent.mkdir(parents=True, exist_ok=True)
                     handle = open(lock_path, "a+", encoding="utf-8")
@@ -1432,10 +1493,8 @@ class RecoveryJournal:
                         handle = None
                     if self.fallback_directory is not None:
                         try:
-                            fallback_path = self._fallback_events_path()
-                            lock_path = fallback_path.with_name(
-                                fallback_path.name + ".lock"
-                            )
+                            # Fallback writers can also share a manifest.
+                            lock_path = self.fallback_directory / "run.json.lock"
                             lock_path.parent.mkdir(parents=True, exist_ok=True)
                             handle = open(lock_path, "a+", encoding="utf-8")
                             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
@@ -1472,6 +1531,7 @@ class RecoveryJournal:
         self._started_at = started_at
         manifest = {
             "run_id": self._safe_run_id,
+            "run_identity": self._run_token,
             "status": "in_progress",
             "started_at": started_at,
             "finished_at": None,
@@ -1495,6 +1555,7 @@ class RecoveryJournal:
                 suffix += 1
             return superseded_path
 
+        predecessor = None
         try:
             with self._journal_write_lock():
                 self.directory.mkdir(parents=True, exist_ok=True)
@@ -1516,6 +1577,7 @@ class RecoveryJournal:
                     except (UnicodeDecodeError, ValueError, RecursionError):
                         previous = None
                 if isinstance(previous, dict):
+                    predecessor = self._manifest_identity(previous)
                     previous_status = previous.get("status")
                     canonical, detail = normalize_status(previous_status)
                     if previous_status in (None, "") or canonical == "in_progress":
@@ -1534,6 +1596,8 @@ class RecoveryJournal:
                                 "%s (superseded by a new start)"
                                 % (detail or previous_status)
                             )
+                    if previous.get("status_detail"):
+                        superseded_detail = "%s (superseded by a new start)" % previous["status_detail"]
                     superseded = dict(previous)
                     superseded.update(
                         {
@@ -1543,7 +1607,9 @@ class RecoveryJournal:
                             "status": superseded_status,
                             "status_detail": superseded_detail,
                             "started_at": previous.get("started_at"),
-                            "finished_at": started_at,
+                            "finished_at": previous.get("finished_at") or (
+                                started_at if superseded_status == "interrupted" else None
+                            ),
                             "metadata": previous.get("metadata"),
                         }
                     )
@@ -1586,6 +1652,8 @@ class RecoveryJournal:
             # neither in memory nor in the fallback copy it writes below.
             self.status = "start_failed"
             manifest["status"] = self.status
+            if predecessor is not None:
+                manifest["primary_predecessor"] = predecessor
             self._fallback_manifest(manifest)
             return False
 
@@ -1678,6 +1746,14 @@ class RecoveryJournal:
         ``pending``, copied to the fallback, and reported via ``audit_errors``.
         """
         raw_payload = dict(record)
+        if not str(raw_payload.get("run_id") or "").strip():
+            raw_payload["run_id"] = self._safe_run_id
+        raw_run_id = raw_payload.get("run_id")
+        if raw_run_id:
+            raw_payload["run_identity"] = (
+                self._run_token if raw_run_id == self._safe_run_id
+                else _safe_identity_token(raw_run_id, "run")
+            )
         raw_event_id = raw_payload.get("event_id")
         payload = redact_value(raw_payload)
         if not isinstance(payload, dict):  # defensive: redact_value preserves mappings
@@ -1776,8 +1852,20 @@ class RecoveryJournal:
         line = _JSON_LINE_SEPARATOR_RE.sub(
             lambda match: "\\u%04x" % ord(match.group(0)), line
         )
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        encoded = (line + "\n").encode("utf-8")
+        with open(path, "a+b") as handle:
+            if handle.tell():
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    handle.seek(0)
+                    tail = handle.read().rsplit(b"\n", 1)[-1]
+                    try:
+                        if not isinstance(json.loads(tail), dict):
+                            raise ValueError("last journal entry is not an object")
+                    except (ValueError, RecursionError) as exc:
+                        self._record_audit_error("JOURNAL_TRUNCATED_TAIL", exc)
+                    handle.write(b"\n")
+            handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
 
@@ -1893,7 +1981,8 @@ class RecoveryJournal:
         if not needs_review:
             try:
                 needs_review = _records_need_review(
-                    list(self.records()) + list(self.pending)
+                    record for record in list(self.records()) + list(self.pending)
+                    if self._owns_record(record)
                 )
             except Exception:  # noqa: BLE001 - a corrupt journal must not abort finalize
                 needs_review = False
@@ -1902,6 +1991,7 @@ class RecoveryJournal:
         )
         manifest = {
             "run_id": self._safe_run_id,
+            "run_identity": self._run_token,
             "status": canonical_status,
             "status_detail": redact_text(status_detail),
             "started_at": self._started_at
@@ -1919,7 +2009,7 @@ class RecoveryJournal:
             ),
             "pending_events": len(self.pending),
         }
-        if not manifest["started_at"]:
+        if not self._started_at:
             for path in (
                 self.run_path,
                 (
@@ -1937,14 +2027,33 @@ class RecoveryJournal:
                     # to abort finalize; the documented path recovers
                     # started_at when possible and otherwise carries None.
                     continue
-                if isinstance(existing, Mapping):
-                    manifest["started_at"] = existing.get("started_at")
-                if manifest["started_at"]:
+                if isinstance(existing, Mapping) and self._owns_manifest(existing):
+                    manifest["started_at"] = manifest["started_at"] or existing.get("started_at")
+                    previous_metadata = existing.get("metadata")
+                    if isinstance(previous_metadata, Mapping):
+                        self.metadata = {**previous_metadata, **self.metadata}
+                        manifest["metadata"] = self.metadata
                     break
         self.status = canonical_status
         try:
             with self._journal_write_lock():
                 self.directory.mkdir(parents=True, exist_ok=True)
+                try:
+                    current = json.loads(self.run_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, RecursionError):
+                    current = None
+                if (
+                    isinstance(current, Mapping)
+                    and (current.get("run_id") or current.get("run_identity"))
+                    and not self._owns_manifest(current)
+                    and not self._can_restore_primary(current)
+                ):
+                    self._record_audit_error(
+                        "JOURNAL_STALE_FINALIZE",
+                        ValueError("a newer run owns the active manifest"),
+                    )
+                    self._fallback_manifest(manifest)
+                    return manifest
                 _atomic_write_text(
                     self.run_path,
                     json.dumps(
@@ -2120,20 +2229,26 @@ class MarkdownReport:
         :class:`ReportWriteError` rather than discarding history.
         """
         primary_error: Optional[OSError] = None
+        primary_text = None
+        primary_mtime = None
         try:
-            return self.path.read_text(encoding="utf-8", errors="replace")
+            primary_mtime = self.path.stat().st_mtime_ns
+            primary_text = self.path.read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
             pass
         except OSError as exc:
             primary_error = exc
         if self.fallback_path is not None:
             try:
+                fallback_mtime = self.fallback_path.stat().st_mtime_ns
                 text = self.fallback_path.read_text(
                     encoding="utf-8", errors="replace"
                 )
             except FileNotFoundError:
                 pass
             except OSError as exc:
+                if primary_text is not None:
+                    return primary_text
                 raise ReportWriteError(
                     "cannot read recovery report %s: %s" % (self.fallback_path, exc)
                 ) from exc
@@ -2142,12 +2257,45 @@ class MarkdownReport:
                 # "Recovery report (fallback)") in read(): a later write to the
                 # fallback must not rewrite it to the primary title.  The
                 # primary heading is substituted only when writing self.path.
-                return text
+                if primary_text is None:
+                    return text
+                # The newer snapshot wins conflicting sections (primary wins
+                # ties). Carry complete sections unique to the other snapshot.
+                if fallback_mtime > primary_mtime:
+                    return self._merge_sections(text, primary_text)
+                return self._merge_sections(primary_text, text)
+        if primary_text is not None:
+            return primary_text
         if primary_error is not None:
             raise ReportWriteError(
                 "cannot read recovery report %s: %s" % (self.path, primary_error)
             ) from primary_error
         return ""
+
+    @staticmethod
+    def _merge_sections(preferred: str, other: str) -> str:
+        sections = re.compile(
+            r"<!-- recovery-run:([^ ]+) -->"
+            r"(?:(?!<!-- recovery-run:).)*?<!-- /recovery-run:\1 -->",
+            re.DOTALL,
+        )
+        known = {match.group(1) for match in sections.finditer(preferred)}
+        for match in sections.finditer(other):
+            if match.group(1) not in known:
+                preferred = preferred.rstrip() + "\n\n" + match.group(0) + "\n"
+                known.add(match.group(1))
+        return preferred
+
+    @contextlib.contextmanager
+    def _write_lock(self):
+        paths = {self.path.parent.resolve() / self.path.name}
+        if self.fallback_path is not None:
+            paths.add(self.fallback_path.parent.resolve() / self.fallback_path.name)
+        with contextlib.ExitStack() as locks:
+            # Acquire shared lock files in a stable order, once per path.
+            for path in sorted(paths):
+                locks.enter_context(_report_write_lock(path))
+            yield
 
     def upsert_section(self, run_id: str, body: str) -> Path:
         """Insert or replace one run's delimited section and write the report.
@@ -2170,7 +2318,7 @@ class MarkdownReport:
         start = _SECTION_START % run_id
         end = _SECTION_END % run_id
         section = "%s\n%s\n%s" % (start, body.rstrip(), end)
-        with _report_write_lock(self.path):
+        with self._write_lock():
             text = self.read() or "# %s\n" % self.title
             text = _neutralize_orphan_starts(text, start, end)
             start_index = text.find(start)
@@ -2196,7 +2344,7 @@ class MarkdownReport:
         Counterexample: finalized sections are never rewritten; their recorded
         status is history.
         """
-        with _report_write_lock(self.path):
+        with self._write_lock():
             try:
                 text = self.read()
             except ReportWriteError:
@@ -2467,7 +2615,12 @@ class RecoveryController:
         Counterexample: emitting a record for a successful check would inflate
         the audit; only incidents and their recoveries belong here.
         """
-        with self._lock:
+        journal_lock = (
+            self.journal._journal_write_lock()
+            if isinstance(self.journal, RecoveryJournal) else contextlib.nullcontext()
+        )
+        with self._lock, contextlib.ExitStack() as journal_scope:
+            journal_scope.enter_context(journal_lock)
             threshold_stop = self.policy.exceeds(diagnostic)
             if threshold_stop:
                 # ``terminated`` is the documented outcome for a diagnostic
@@ -2515,9 +2668,9 @@ class RecoveryController:
                 max_attempts=max_attempts,
                 outcome=outcome,
                 fallback=fallback,
-                omissions=list(omissions),
-                substitutions=list(substitutions),
-                affected_outputs=list(affected_outputs),
+                omissions=omissions,
+                substitutions=substitutions,
+                affected_outputs=affected_outputs,
                 validation=validation,
                 remaining_uncertainty=remaining_uncertainty,
                 human_review=human_review,
@@ -2528,6 +2681,7 @@ class RecoveryController:
             persisted = True
             if journal and self.journal is not None:
                 persisted = self.journal.append(record.to_dict())
+            journal_scope.close()
             if not persisted:
                 # The threshold stop is still enforced, but a reader must not
                 # believe the record reached the durable journal.
@@ -3048,8 +3202,10 @@ def render_run_markdown(
     Counterexample: omitting the status would make an interrupted or
     threshold-terminated run look like a completed one.
     """
-    items = [_coerce_record(item) for item in (records or ())]
-    items = [item for item in items if item is not None]
+    raw_items = list(records or ())
+    coerced = [_coerce_record(item) for item in raw_items]
+    items = [item for item in coerced if item is not None]
+    malformed = [raw for raw, item in zip(raw_items, coerced) if item is None]
     # The run id is caller/CLI supplied; collapse line breaks and render it as
     # a code span whose fence is longer than any backtick run in the value, so
     # it cannot forge a heading or an inline link.
@@ -3058,7 +3214,8 @@ def render_run_markdown(
     canonical_status, status_detail = _reconcile_run_status(
         canonical_status,
         status_detail,
-        _records_need_review(items) or _summary_needs_review(summary),
+        _records_need_review(raw_items) or _records_need_review(items)
+        or _summary_needs_review(summary),
     )
     lines = [
         "## Run %s" % _inline_code(safe_run_id),
@@ -3092,9 +3249,17 @@ def render_run_markdown(
             % _inline_code(json.dumps(config, sort_keys=True))
         )
     lines.append("")
-    if not items:
+    if malformed:
+        lines.extend([
+            "%d malformed recovery event(s) could not be rendered; inspect the journal."
+            % len(malformed),
+            "",
+        ])
+        if _records_need_review(malformed):
+            lines.extend(["The malformed recovery events require human review.", ""])
+    if not raw_items:
         lines.extend([empty_text, ""])
-    else:
+    if items:
         lines.append("### Summary")
         lines.append("")
         lines.append(recovery_summary_line(items))

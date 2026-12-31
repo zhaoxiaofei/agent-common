@@ -26,6 +26,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from .endpoint import _stored_endpoint_problem, split_endpoint_credentials
 from .errors import config_error
+from .recovery import redact_value
 
 #: An environment variable name (POSIX shell identifier shape).
 _ENV_KEY_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -167,10 +168,18 @@ def overlay_catalog(
                 "unsupported schema_version %r in %s"
                 % (document.get("schema_version"), path)
             )
+        try:
+            datetime.date.fromisoformat(document.get("updated_at"))
+        except (TypeError, ValueError):
+            raise config_error("bad updated_at date in %s" % path) from None
         by_id: Dict[str, Dict[str, Any]] = {}
         base_secrets: Dict[str, str] = {}
+        if not isinstance(document.get("models"), list):
+            raise config_error("model catalog models must be a list in %s" % path)
         for entry in document["models"]:
             model_id = entry["id"]
+            if not isinstance(model_id, str) or not model_id:
+                raise config_error("model id must be a non-empty string in %s" % path)
             if model_id in by_id:
                 # check_model_catalog rejects duplicates, but the runtime used
                 # to keep whichever entry came last.
@@ -287,7 +296,7 @@ def overlay_catalog(
                     raise config_error(
                         "model %r: provider %r must be a non-empty string "
                         "without surrounding whitespace in %s"
-                        % (name, provider, path)
+                        % (name, redact_value(provider), path)
                     )
                 update["dsh_provider"] = provider
             if "base_url" in facts and facts["base_url"] is not None:
@@ -299,7 +308,7 @@ def overlay_catalog(
                 if not isinstance(raw_base, str) or not raw_base.strip():
                     raise config_error(
                         "model %r: base_url %r must be a non-empty string in %s"
-                        % (name, raw_base, path)
+                        % (name, redact_value(raw_base), path)
                     )
                 # The catalog is a shared, agent-readable artifact.  Keep the
                 # public table and the exported constants credential-free and

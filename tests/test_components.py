@@ -323,7 +323,12 @@ class NestedManifestLocationTests(unittest.TestCase):
 
     def test_an_arbitrary_hidden_directory_below_agent_common_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
-            nested = Path(directory) / "agent-common" / ".hidden" / "copy"
+            asset = Path(directory) / "agent-common"
+            package = asset / "agent_common"
+            package.mkdir(parents=True)
+            (package / "__init__.py").touch()
+            (package / "VERSION").write_text("1")
+            nested = asset / ".hidden" / "copy"
             nested.mkdir(parents=True)
             with self.assertRaises(Exception):
                 components.write_manifest(nested, [])
@@ -396,6 +401,28 @@ class _Fixes20261215ManifestTests(unittest.TestCase):
                 with self.assertRaises(ConfigError):
                     components.write_manifest(root, [], extra={"n": value})
                 self.assertFalse((root / "repo-commits.json").exists())
+
+class RunDirectoryManifestTests(unittest.TestCase):
+    def test_unrelated_run_directory_named_agent_common_is_allowed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "runs" / "agent-common" / "03_fix_bugs" / "scratch" / "copy"
+            root.mkdir(parents=True)
+            rows = [{"path": ".", "commit": "a" * 40, "dirty": False}]
+            written = components.write_manifest(root, rows)
+            self.assertEqual(components.read_manifest(root), written)
+
+
+class FrozenManifestIdentityTests(unittest.TestCase):
+    def test_frozen_manifest_requires_root_and_valid_row_shape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            valid = {"path": ".", "commit": "a" * 40, "dirty": False}
+            for rows in ([], [{"path": "sub", "commit": "a" * 40, "dirty": False}],
+                         [{**valid, "commit": 7}], [{**valid, "commit": None, "skipped": "none"}],
+                         [valid, {"path": "../escape", "commit": "a" * 40, "dirty": False}]):
+                with self.subTest(rows=rows):
+                    self.assertTrue(components.manifest_problems(root, {"copy_id": "x", "repos": rows}))
+            self.assertEqual(components.manifest_problems(root, {"copy_id": "x", "repos": [valid]}), [])
 
 
 if __name__ == "__main__":

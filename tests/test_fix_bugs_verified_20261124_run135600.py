@@ -382,8 +382,10 @@ class EndpointCatalogPayloadTests(unittest.TestCase):
     def test_valid_and_empty_listings_still_work(self):
         self.assertEqual(self._payload(b'{"data":[]}'), [])
         self.assertEqual(
-            self._payload(b'{"data":[{"id":"m1"},{"no_id":true}]}'), [{"id": "m1"}]
+            self._payload(b'{"data":[{"id":"m1"}]}'), [{"id": "m1"}]
         )
+        with self.assertRaises(model_runtime._EndpointProbeError):
+            self._payload(b'{"data":[{"id":"m1"},{"no_id":true}]}')
 
 
 class CompletionBudgetNegativeReserveTests(unittest.TestCase):

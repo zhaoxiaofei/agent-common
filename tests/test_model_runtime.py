@@ -42,6 +42,7 @@ class CatalogPolicyTests(unittest.TestCase):
             model_runtime.reload_model_catalog()
 
 
+@mock.patch.dict(os.environ, {"PAPER_AGENT_REASONING_EFFORT": ""})
 class DefaultReasoningLevelTests(unittest.TestCase):
     """The catalog's defaults are the one policy every harness reads."""
 
@@ -843,6 +844,7 @@ class CatalogReloadTests(unittest.TestCase):
         if reload:
             model_runtime.reload_model_catalog()
 
+    @mock.patch.dict(os.environ, {"PAPER_AGENT_REASONING_EFFORT": ""})
     def test_reload_refreshes_the_exported_constants_and_request_routes(self):
         def mutate(catalog):
             qwen = self._entry(catalog, "qwen3.8-27b")
@@ -1998,6 +2000,163 @@ class _RepairCatalogMetadataParityTests(unittest.TestCase):
                         missing_is_fatal=True,
                     )
 
+
+class CatalogIdValidationTests(unittest.TestCase):
+    def test_unreferenced_ids_must_be_nonempty_strings(self):
+        from agent_common import catalog
+
+        canonical = Path(catalog.__file__).with_name("model_catalog.json")
+        for bad in (12, ""):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as directory:
+                data = json.loads(canonical.read_text())
+                data["models"][0]["id"] = bad
+                path = Path(directory) / "models.json"
+                path.write_text(json.dumps(data))
+                with self.assertRaises(model_runtime.ConfigError):
+                    catalog.overlay_catalog({}, path, missing_is_fatal=True)
+
+
+class CatalogContainerValidationTests(unittest.TestCase):
+    def test_models_container_must_be_list(self):
+        from agent_common import catalog
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "models.json"
+            path.write_text(json.dumps({"schema_version": 1, "updated_at": "2026-01-01", "models": {}}))
+            with self.assertRaises(model_runtime.ConfigError):
+                catalog.overlay_catalog({}, path, missing_is_fatal=True)
+
+
+class CatalogDateValidationTests(unittest.TestCase):
+    def test_updated_at_matches_checker_date_contract(self):
+        from agent_common import catalog
+
+        for bad in ("not-a-date", None, 20261231):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "models.json"
+                path.write_text(json.dumps({"schema_version": 1, "updated_at": bad, "models": []}))
+                with self.assertRaises(model_runtime.ConfigError):
+                    catalog.overlay_catalog({}, path, missing_is_fatal=True)
+
+
+class CatalogRouteRedactionTests(unittest.TestCase):
+    def test_malformed_route_diagnostics_mask_credentials(self):
+        from agent_common import catalog
+
+        canonical = Path(catalog.__file__).with_name("model_catalog.json")
+        for field, value in (("base_url", {"api_key": "FAKE_SECRET"}),
+                             ("provider", "api_key=FAKE_SECRET "),
+                             ("provider", {"api_key": "FAKE_SECRET"})):
+            with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as directory:
+                data = json.loads(canonical.read_text())
+                data["models"][0][field] = value
+                path = Path(directory) / "catalog.json"
+                path.write_text(json.dumps(data))
+                with self.assertRaises(model_runtime.ConfigError) as error:
+                    catalog.overlay_catalog({}, path, missing_is_fatal=True)
+                self.assertIn(field, str(error.exception))
+                self.assertNotIn("FAKE_SECRET", str(error.exception))
+
+
+class ModelsListingIdTests(unittest.TestCase):
+    def test_invalid_listing_id_fails_resolution(self):
+        import io
+
+        for bad_id in ({"bad": 1}, 12, "", None):
+            with self.subTest(bad_id=bad_id):
+                response = io.BytesIO(json.dumps({"data": [{"id": bad_id}]}).encode())
+                with mock.patch.object(urllib.request, "build_opener") as opener:
+                    opener.return_value.open.return_value = response
+                    selection = model_runtime.resolve_agent_selection(
+                        harness="dsh", model="https://endpoint.example/v1")
+                    model, context, error = model_runtime.resolve_endpoint_model(selection)
+                self.assertEqual(model, "")
+                self.assertIsNone(context)
+                self.assertIn("invalid model id", error)
+
+
+class ChunkedResponseTruncationTests(unittest.TestCase):
+    def test_chunked_response_must_finish_with_verified_terminator(self):
+        class Chunked(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"3\r\nabc\r\n")
+                if self.path.endswith("complete"):
+                    self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                self.close_connection = True
+
+        upstream = _start_server(Chunked)
+        base, error = model_runtime.start_prep_proxy(
+            "http://127.0.0.1:%d/v1" % upstream.server_address[1], {})
+        self.assertEqual(error, "")
+        try:
+            for path in ("/v1/truncated", "/v1/complete"):
+                with self.subTest(path=path):
+                    host, port = _host_port(base)
+                    connection = http.client.HTTPConnection(host, port, timeout=5)
+                    try:
+                        connection.request("GET", path)
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 200)
+                        if path.endswith("truncated"):
+                            with self.assertRaises(http.client.IncompleteRead):
+                                response.read()
+                        else:
+                            self.assertEqual(response.read(), b"abc")
+                    finally:
+                        connection.close()
+        finally:
+            model_runtime.stop_prep_proxy(base)
+            _stop_server(upstream)
+
+
+class MixedCaseCookieForwardingTests(unittest.TestCase):
+    def test_both_proxies_combine_cookie_header_names_case_insensitively(self):
+        class Recorder(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.server.cookies = self.headers.get_all("Cookie")
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        upstream = _start_server(Recorder)
+        target = "http://127.0.0.1:%d/v1" % upstream.server_address[1]
+        prep_base, error = model_runtime.start_prep_proxy(target, {})
+        self.assertEqual(error, "")
+        retry = llm_retry.RetryProxy(target)
+        retry_base = retry.start()
+        try:
+            for base in (prep_base, retry_base):
+                with self.subTest(base=base):
+                    host, port = _host_port(base)
+                    connection = http.client.HTTPConnection(host, port, timeout=5)
+                    try:
+                        connection.putrequest("POST", "/v1/chat")
+                        connection.putheader("Content-Length", "2")
+                        connection.putheader("Cookie", "a=1")
+                        connection.putheader("cookie", "b=2")
+                        connection.endheaders(b"{}")
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 200)
+                        response.read()
+                        self.assertEqual(upstream.cookies, ["a=1; b=2"])
+                    finally:
+                        connection.close()
+        finally:
+            model_runtime.stop_prep_proxy(prep_base)
+            retry.stop()
+            _stop_server(upstream)
 
 if __name__ == "__main__":
     unittest.main()

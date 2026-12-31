@@ -261,6 +261,16 @@ class UnknownEffortTests(unittest.TestCase):
         self.assertIsNone(next_lower_effort(None))
         self.assertIsNone(next_lower_effort(""))
 
+class ProviderErrorPayloadTests(unittest.TestCase):
+    def test_blank_message_cannot_mask_nonempty_error(self):
+        for payload in ({"message": "  ", "code": "BAD"}, {"message": "  "}):
+            with self.subTest(payload=payload):
+                choice = {"finish_reason": "stop", "message": {"content": "answer"},
+                          "error": payload}
+                problem = classify_answer(choice, 100)
+                self.assertEqual(problem.kind, ANSWER_UNFINISHED)
+                self.assertIn("BAD" if "code" in payload else "error payload", problem.message)
+
 
 if __name__ == "__main__":
     unittest.main()

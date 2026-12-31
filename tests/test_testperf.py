@@ -145,6 +145,14 @@ class DurationCacheTests(unittest.TestCase):
         self.assertEqual(testperf.dispatch_order(names, {"z.py": 5.0, "a.py": 5.0, "m.py": 5.0}),
                          ["z.py", "a.py", "m.py"])
 
+class DurationMedianOverflowTests(unittest.TestCase):
+    def test_finite_large_samples_do_not_create_infinite_median(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "durations.json"
+            path.write_text(json.dumps({"x": [1.6e308, 1.7e308]}))
+            self.assertAlmostEqual(testperf.load_durations(path)["x"] / 1e308, 1.65)
+        self.assertEqual(testperf.median_of([5e-324, 5e-324]), 5e-324)
+
 
 if __name__ == "__main__":
     unittest.main()

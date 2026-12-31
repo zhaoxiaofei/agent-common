@@ -228,7 +228,13 @@ def median_of(values: Sequence[float]) -> float:
     """
     vals = sorted(float(v) for v in values)
     n = len(vals)
-    return vals[n // 2] if n % 2 else (vals[n // 2 - 1] + vals[n // 2]) / 2
+    if n % 2:
+        return vals[n // 2]
+    lower, upper = vals[n // 2 - 1], vals[n // 2]
+    total = lower + upper
+    if math.isfinite(total):
+        return total / 2
+    return lower / 2 + upper / 2
 
 
 def load_durations(path: Path) -> Dict[str, float]:

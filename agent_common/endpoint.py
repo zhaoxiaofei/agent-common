@@ -63,17 +63,7 @@ def _invalid_port_is_credential_shaped(
     )
 
 
-def _host_validation_problem(host: str) -> str:
-    """Why ``host`` is not a usable DNS/IPv6 host name, or ``""``."""
-    text = str(host or "")
-    if any(
-        character.isspace()
-        or ord(character) < 0x20
-        or ord(character) == 0x7F
-        for character in text
-    ):
-        return "host contains whitespace or control characters"
-    return ""
+_host_validation_problem = _redaction._host_validation_problem
 
 
 def _authority_credential_reason(
@@ -510,6 +500,11 @@ def split_endpoint_credentials(url: str) -> Tuple[str, str]:
         # The whole authority was a credential assignment; never return a
         # host-less ``https:///v1`` artifact.
         netloc = "<redacted>"
+    path, path_secrets = _redaction._redact_path_and_extract(
+        parsed.path, _credential_key, _authorization_key
+    )
+    if not secret and path_secrets:
+        secret = path_secrets[0]
     query_changed, query, secret = _split_query_component(
         parsed.query, secret
     )
@@ -521,11 +516,6 @@ def split_endpoint_credentials(url: str) -> Tuple[str, str]:
         _fragment_changed, fragment, secret = _split_query_component(
             fragment, secret
         )
-    path, path_secrets = _redaction._redact_path_and_extract(
-        parsed.path, _credential_key, _authorization_key
-    )
-    if not secret and path_secrets:
-        secret = path_secrets[0]
     return (
         urllib.parse.urlunsplit(
             (parsed.scheme, netloc, path, query, fragment)
@@ -796,8 +786,11 @@ def endpoint_base(url: str) -> str:
             problem_netloc, userinfo_hint=True
         )
         safe_netloc = cleaned_netloc or "<redacted>"
+        safe_path = _redaction._redact_path_credentials(
+            parsed.path, _credential_key, _authorization_key
+        )
         safe = urllib.parse.urlunsplit(
-            (parsed.scheme, safe_netloc, parsed.path, "", "")
+            (parsed.scheme, safe_netloc, safe_path, "", "")
         )
         raise config_error(
             "--agent-model endpoint %r has an invalid port" % safe

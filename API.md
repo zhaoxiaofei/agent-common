@@ -340,8 +340,8 @@ failed = dsh_events.turn_end_failed(event)       # True/False/None
 message = dsh_events.turn_end_error(event.get("reason"))
 ```
 
-Counterexample: `turn_end_failed(...) is False` does not mean the line was a
-turn-end event; test `is not None` when that distinction matters.
+A return value of `None` identifies a non-turn-end event. For a turn-end
+event, `False` means success and `True` means failure.
 
 ## `agent_cli` — one-shot `dsh` argv
 

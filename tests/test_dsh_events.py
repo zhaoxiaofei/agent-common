@@ -305,6 +305,54 @@ class _RepairDshEventFixes20261228Tests(unittest.TestCase):
                 self.assertEqual(turn_end_error(reason), "")
         self.assertEqual(turn_end_error("boom"), "boom")
 
+class ContradictoryTurnEndTests(unittest.TestCase):
+    def test_every_explicit_failure_marker_wins(self):
+        for fields in ({"status": "ok", "reason": "connection reset"},
+                       {"status": "ok", "error": {"message": "failed"}},
+                       {"status": False, "kind": "completed"},
+                       {"status": "ok", "reason": {"kind": False}}):
+            with self.subTest(fields=fields):
+                self.assertTrue(turn_end_failed({"type": "turn_end", **fields}))
+        for reason in (None, False, 0, [], {}):
+            self.assertFalse(turn_end_failed({"type": "turn_end", "status": "ok",
+                                              "reason": reason}))
+
+
+class IncidentalHttpNumberTests(unittest.TestCase):
+    def test_versioned_http_status_line_is_explicit_context(self):
+        for status, message in (
+            (503, "HTTP/1.1 503 Service Unavailable"),
+            (409, "HTTP/2 409 Conflict"),
+        ):
+            with self.subTest(message=message):
+                failure = dsh_events.classify_turn_end(
+                    {"type": "turn_end", "reason": {"kind": "error", "message": message}}
+                )
+                self.assertEqual(failure.detail.get("status"), status)
+                self.assertTrue(failure.retryable)
+
+    def test_token_count_does_not_override_transport_code(self):
+        event = {"type": "turn_end", "reason": {"kind": "error", "code": "TRANSPORT",
+                 "error": {"message": "connection reset, max_tokens=401"}}}
+        failure = dsh_events.classify_turn_end(event)
+        self.assertEqual(failure.kind, dsh_events.FAILURE_TRANSPORT)
+        self.assertTrue(failure.retryable)
+        self.assertNotIn("status", failure.detail)
+
+
+class RetryStatusPolicyTests(unittest.TestCase):
+    def test_failure_statuses_follow_retry_schedule(self):
+        from agent_common.llm_retry import RetrySchedule
+
+        schedule = RetrySchedule()
+        for status in (409, 425, 400, 401, 500, 501, 503):
+            with self.subTest(status=status):
+                failure = dsh_events.classify_turn_end({"type": "turn_end",
+                    "reason": {"kind": "error", "error": {"message": f"HTTP {status}"}}})
+                self.assertEqual(failure.retryable, schedule.status_is_retryable(status))
+                if status in (409, 425):
+                    self.assertEqual(failure.kind, dsh_events.FAILURE_TRANSPORT)
+
 
 if __name__ == "__main__":
     unittest.main()

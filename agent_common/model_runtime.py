@@ -1764,7 +1764,10 @@ def _endpoint_catalog(base_url: str, api_key: str = "", timeout: float = 5.0) ->
             "the endpoint /models listing has no data list; "
             "expected an OpenAI-compatible {\"data\": [...]} document"
         )
-    return [item for item in data if isinstance(item, dict) and item.get("id")]
+    for item in data:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
+            raise _EndpointProbeError("the endpoint /models listing contains an invalid model id")
+    return data
 
 
 def _endpoint_context(entries: Sequence[Mapping[str, Any]], model: str) -> Optional[int]:
@@ -1893,7 +1896,7 @@ def resolve_endpoint_model(
     # A listing that repeats one id names one model, not an ambiguity.  Keep
     # the first-seen order so the error message (when there really are several)
     # stays deterministic.
-    models = list(dict.fromkeys(str(entry.get("id")) for entry in entries))
+    models = list(dict.fromkeys(entry["id"] for entry in entries))
     if len(models) == 1:
         return models[0], _endpoint_context(entries, models[0]), ""
     if len(models) > 1:

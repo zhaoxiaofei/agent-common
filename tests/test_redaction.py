@@ -734,5 +734,50 @@ class _VerifiedRedactionFixes20261227Tests(unittest.TestCase):
                 self.assertTrue(endpoint._stored_endpoint_problem(url))
 
 
+class EndpointCredentialPrecedenceTests(unittest.TestCase):
+    def test_userinfo_then_path_then_query_then_fragment(self):
+        for url, expected in (
+            ("https://example.test/api_key=PATHSECRET?api_key=QUERYSECRET", "PATHSECRET"),
+            ("https://u:USERSECRET@example.test/api_key=PATHSECRET?api_key=QUERYSECRET", "USERSECRET"),
+            ("https://example.test?api_key=QUERYSECRET#api_key=FRAGMENTSECRET", "QUERYSECRET"),
+        ):
+            with self.subTest(url=url):
+                safe, secret = endpoint.split_endpoint_credentials(url)
+                self.assertEqual(secret, expected)
+                self.assertNotIn("SECRET", safe)
+
+
+class JsonEscapedCredentialKeyTests(unittest.TestCase):
+    def test_json_unicode_escape_names_are_masked_without_breaking_json(self):
+        for raw in (r'{"api\u005fkey":"FAKE_SECRET","max_tokens":5}',
+                    r'{"\u0061uthorization":"Bearer FAKE_SECRET"}'):
+            with self.subTest(raw=raw):
+                output = recovery.redact_text(raw)
+                self.assertNotIn("FAKE_SECRET", output)
+                parsed = json.loads(output)
+                self.assertIn("<redacted>", next(iter(parsed.values())))
+                if "max_tokens" in parsed:
+                    self.assertEqual(parsed["max_tokens"], 5)
+
+
+class BareQueryCredentialExtractionTests(unittest.TestCase):
+    def test_encoded_assignment_is_extracted_in_isolation(self):
+        for encoded in ("api_key%3DFAKE_SECRET", "api%255Fkey%253DFAKE_SECRET"):
+            with self.subTest(encoded=encoded):
+                safe, secret = endpoint.split_endpoint_credentials(
+                    "https://example.test/v1?" + encoded + "&model=x")
+                self.assertEqual(safe, "https://example.test/v1?model=x")
+                self.assertEqual(secret, "FAKE_SECRET")
+
+
+class InvalidPortPathCredentialTests(unittest.TestCase):
+    def test_invalid_port_error_masks_secret_in_path(self):
+        for port in ("bad", "65536"):
+            with self.subTest(port=port):
+                with self.assertRaises(model_runtime.ConfigError) as error:
+                    endpoint.endpoint_base("https://example.test:" + port + "/api_key=FAKE_SECRET/v1")
+                self.assertIn("invalid port", str(error.exception))
+                self.assertNotIn("FAKE_SECRET", str(error.exception))
+
 if __name__ == "__main__":
     unittest.main()

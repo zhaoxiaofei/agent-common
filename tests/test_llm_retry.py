@@ -734,6 +734,69 @@ class _Fixes20261215RetryProxyTests(unittest.TestCase):
         self.assertIn('start_prep_proxy("https://host/v1"', doc)
         self.assertNotIn("start_prep_proxy(selection)", doc)
 
+class DuplicateContentLengthTests(unittest.TestCase):
+    def test_conflicting_or_blank_lengths_rejected_before_read(self):
+        import io
+        from email.message import Message
+        from agent_common.llm_retry import _read_request_body
+
+        for values in (("3", "5"), ("",), ("3", ""), ("3", "bad")):
+            with self.subTest(values=values):
+                headers = Message()
+                for value in values:
+                    headers["Content-Length"] = value
+                body = io.BytesIO(b"abcde")
+                with self.assertRaises(ValueError):
+                    _read_request_body(body, headers)
+                self.assertEqual(body.tell(), 0)
+        headers = Message()
+        headers["Content-Length"] = "3"
+        headers["content-length"] = "3"
+        self.assertEqual(_read_request_body(io.BytesIO(b"abc"), headers), b"abc")
+
+
+class MultipleTransferEncodingTests(unittest.TestCase):
+    def test_any_transfer_encoding_is_unsupported(self):
+        from email.message import Message
+        from agent_common.llm_retry import _request_is_chunked
+
+        for values in (("identity", "chunked"), ("gzip",), ("",), ("CHUNKED",)):
+            with self.subTest(values=values):
+                headers = Message()
+                headers["Content-Length"] = "3"
+                for value in values:
+                    headers["Transfer-Encoding"] = value
+                self.assertTrue(_request_is_chunked(headers))
+        self.assertFalse(_request_is_chunked({"Content-Length": "3"}))
+
+
+class FragmentRequestTargetTests(unittest.TestCase):
+    def test_fragments_are_rejected_by_both_proxies(self):
+        from types import SimpleNamespace
+        from agent_common.proxy import _PrepProxyHandler
+
+        retry = RetryProxy("https://host/v1")
+        prep = object.__new__(_PrepProxyHandler)
+        prep.server = SimpleNamespace(target_base="https://host/v1", target_query="")
+        for target in ("/chat#api_key=FAKE_SECRET", "/chat?x=1#fragment", "/chat#"):
+            for make_target in (retry.target_path, lambda path: prep._target()):
+                with self.subTest(target=target, make_target=make_target):
+                    prep.path = target
+                    with self.assertRaises(ValueError) as caught:
+                        make_target(target)
+                    self.assertNotIn("FAKE_SECRET", str(caught.exception))
+
+
+class RetryProxyHostValidationTests(unittest.TestCase):
+    def test_host_whitespace_is_rejected_at_construction(self):
+        for host in ("bad host", "bad\u00a0host"):
+            with self.subTest(host=host):
+                with self.assertRaises(ValueError) as error:
+                    RetryProxy("http://" + host + "/v1")
+                self.assertIn("invalid host", str(error.exception))
+        self.assertEqual(RetryProxy("http://localhost:8080/v1").upstream_base,
+                         "http://localhost:8080/v1")
+
 
 if __name__ == "__main__":
     unittest.main()

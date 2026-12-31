@@ -512,7 +512,10 @@ class ManifestCheckerRobustnessTests(unittest.TestCase):
             copy_root = Path(directory) / "copy"
             (copy_root / "agent-common").mkdir(parents=True)
             (copy_root / "repo-commits.json").write_text(
-                json.dumps({"copy_id": "abc123", "repos": []}), encoding="utf-8"
+                json.dumps({
+                    "copy_id": "abc123",
+                    "repos": [{"path": ".", "commit": "a" * 40, "dirty": False}],
+                }), encoding="utf-8"
             )
             with mock.patch.object(
                 check_repo_commits, "ROOT", copy_root / "agent-common"
@@ -635,7 +638,7 @@ class MakefileScratchTests(unittest.TestCase):
             directory = Path(directory)
             log = self._fake_mktemp(directory)
             completed = self._make(
-                "test", "PYTHON=%s" % self.TRUE, path=directory
+                "test", "PYTHON=%s" % self.TRUE, "TEST_TMPDIR=", path=directory
             )
             self.assertEqual(completed.returncode, 0, completed.stderr)
             created = [line for line in log.read_text().splitlines() if line]

@@ -516,6 +516,7 @@ class ModelPatchRegressionTests(unittest.TestCase):
             "",
         )
 
+    @mock.patch.dict(os.environ, {"PAPER_AGENT_REASONING_EFFORT": ""})
     def test_default_plus_raw_qwen_gets_the_family_builder(self):
         patch = model_runtime.dsh_patch_text(
             model_runtime.AgentSelection(harness="dsh", model="default"),
@@ -526,6 +527,7 @@ class ModelPatchRegressionTests(unittest.TestCase):
         self.assertIn("provider: qwen", patch)
         self.assertIn('reasoningEffort: "medium"', patch)
 
+    @mock.patch.dict(os.environ, {"PAPER_AGENT_REASONING_EFFORT": ""})
     def test_default_plus_raw_dots_and_deepseek_use_their_builders(self):
         dots = model_runtime.dsh_patch_text(
             model_runtime.AgentSelection(harness="dsh", model="default"),
